@@ -28,3 +28,7 @@ uv run book/examples/loop_and_mask.py
 ```sh
 make -C book
 ```
+
+## ライセンス
+
+本リポジトリの解説書およびコードは [Creative Commons Attribution 4.0 International (CC BY 4.0)](LICENSE) の下で提供されています。
