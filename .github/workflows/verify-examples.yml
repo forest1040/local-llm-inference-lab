@@ -16,3 +16,4 @@ jobs:
           uv run book/examples/attention.py
           uv run book/examples/msa2_selection.py
           uv run book/examples/loop_and_mask.py
+          uv run book/examples/ds4_memory.py

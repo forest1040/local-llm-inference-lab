@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["numpy"]
 # ///
-"""小さな因果的注意とMoEルーティング。uv run book/examples/attention.py で実行。"""
+"""小さなCausal Self-AttentionとMoEルーティング。uv run book/examples/attention.py で実行。"""
 import numpy as np
 
 # 3トークン、2次元。Q、K、Vの射影は単位行列。

@@ -7,6 +7,40 @@
 
 2026年12月3〜4日の\href{https://github.com/forest1040/ds4/branches}{開発ブランチ}には、第II部で読んだ再帰的深さを、既存のDeepSeek V4.1 Flashの量子化重みで試す例がある。さらに、長い入力を扱うMetal実装の候補マスクを小さくする変更が続いた。調査時のフォークの\codeinline{main}先端は11月3日の\codeinline{b3f5018}。以下では、12月の変更を読めるよう、実際に差分を確認したコミットにリンクした。
 
+\section{通常のMetal decodeを1トークン・1層だけ追う}
+\label{sec:ds4-normal-decode}
+生成途中の位置 $t$ にあるテキストトークンについて、0始まりの第24層を読む。この層を選ぶ理由は、通常版でも圧縮履歴の索引を引き直し、さらに再帰版では二度通る範囲の入口になるからだ。対象はDeepSeek V4.1 Flashの重みを常駐させた単一のMetalデバイスで、以下のリンクはすべて通常版のコミット\codeinline{b3f5018}に固定した。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>=Stealth,b/.style={draw,rounded corners,align=center,font=\small,inner sep=5pt}]
+\node[b] (proj) at (0,0) {① 正規化済み入力\\からQ・KVを射影};
+\node[b] (sel) at (4.4,0) {② 索引で選択\\圧縮履歴の行ID};
+\node[b] (att) at (9,0) {③ Attention\\直近窓＋選択行};
+\node[b] (ffn) at (9,-1.45) {④ MoE\\専門家を選んで混合};
+\node[b] (next) at (4.4,-1.45) {残差状態を更新\\次の層へ};
+\draw[->] (proj)--(sel); \draw[->] (sel)--(att); \draw[->] (att)--(ffn); \draw[->] (ffn)--(next);
+\end{tikzpicture}
+\caption{第24層の実行順。再帰版では第35層の後に①へ戻る。2周目の③は圧縮履歴を共有し、直近窓を別に持つ。}
+\end{figure}
+
+\paragraph{入口} トークン位置 $t$ を固定したまま、C側のループが層番号 \codeinline{il} を進める。Apple向けの分岐が呼ぶ \codeinline{ds41_graph_layer} は、Attention計算を含むMoE前の処理、MoE、MoE後の残差更新の順に関数をつなぐ。この1層から返るのは次層の入力となる状態で、語彙上のlogitsを作るヘッドは最後の層の後にある。\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4.c#L43372-L43396}{層を回すループ}、\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4.c#L43115-L43120}{1層の入口}
+
+\paragraph{① 射影して現在位置のKVを置く}
+正規化済みの入力を列ベクトル $x$ と書く。\codeinline{ds41_attention_project} は、まず $W_{QA}x$ と $W_{KV}x$ を \codeinline{qr} と \codeinline{kv} に作る。前者はクエリ射影の中間表現で、続く正規化と射影が各ヘッドのQを作る。両重みが対象のQ8形式なら同じ入力をまとめて読む経路を試す。位置回転を施した現在のKVは、その層の直近128位置を覚えるリングバッファの $t\bmod128$ 番に入る。例えば $t=130$ ならスロット2を再利用する。\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4.c#L42071-L42129}{射影から窓への書き込み}
+
+\paragraph{②と③ 履歴の行を選び、値を集約する}
+第24層は \codeinline{ds41_index_source} に含まれる。\codeinline{ds41_attention_select_published} は索引クエリで圧縮履歴を採点し、選んだ行IDを \codeinline{selected_comp} に渡す。十分長い履歴では第20層の候補ブロックを使って探索範囲を絞れる。続く \codeinline{ds41_attention} は、最大128位置の生のKVと、選択した圧縮KVを読む。実装には選択行をAttention内で集める経路と、先に集めてから計算する経路がある。どちらもヘッドごとに値を重み付けして \codeinline{heads} に書き、出力射影に渡す。第\ref{ch:msa2}章のM4と共通するのは「どこを読むか」と「読んだ値をどの比率で混ぜるか」の区別である。ここで値として読む圧縮KVはDeepSeek側の設計だ。\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4.c#L42022-L42069}{索引と選択}、\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4.c#L42132-L42162}{選択行の集約}、\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4_metal.m#L32516}{Metal側の入口}
+
+\paragraph{④ 同じトークンについて、今度は専門家を選ぶ}
+\codeinline{ds41_moe_partial} が正規化済みのMoE入力から専門家ごとのlogit $z_e$ を作る。1トークン用のMetalカーネル \codeinline{kernel_dsv41_router_one} を読むと、選択と混合の区別がコードにも現れる。
+\[
+ p_e=\sqrt{\operatorname{softplus}(z_e)},\qquad
+ E=\operatorname{TopK}_e(p_e+b_e),\qquad
+ w_e\simeq s\,p_e\Big/\sum_{j\in E}p_j\quad(e\in E).
+\]
+$s$ は実装のスケールで、分母には小さい下限がある。カーネルはバイアス込みの値を \codeinline{score} に置いてIDを選び、混合係数 \codeinline{weights} は元の \codeinline{prob} から計算する。第\ref{ch:moe}章のM4では親和度にシグモイドを使ったが、このDeepSeekカーネルではsoftplusの平方根を使う。単一デバイスの経路は選択専門家の出力と共有専門家の出力を残差更新に取り込み、次の層へ進む。\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4.c#L42289-L42326}{Cからルータを呼ぶ箇所}、\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/metal/dsv41.metal#L55-L110}{Metalの選択と混合係数}、\href{https://github.com/forest1040/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/ds4.c#L43097-L43113}{層の出力を残差へ戻す箇所}
+
 \section{40層のうち12層をもう一度使う}
 12月3日の変更は、公開済みのR5-Aアダプタをds4で使えるようにしたものだ。元のGGUFはそのまま使い、アダプタを有効にした単一のMetalテキストセッションで次の順に処理する。番号はソースと同じ0始まりである。\href{https://github.com/forest1040/ds4/blob/512fb0734657a677ce5754b1dea3f737031d7675/docs/DEEPSEEK41_LOOP.md}{実験仕様と検証手順}
 
@@ -23,7 +57,7 @@
 物理層は40組でも、1トークンで層を通る回数は $24+12+12+4=52$ 回になる。これは訪問回数の計算であり、生成時間がちょうど $52/40$ 倍になるとは限らない。2回目は圧縮KVを1回目と共有しつつ、直近128トークンのスライディングウィンドウは自分用に持つ。同じ層でも受け取る隠れ状態は変わるため、利用する履歴をどこまで共有するかも実装仕様になる。ディスクに保存する際は、GGUF・アダプタの内容・LoopCDの係数・prefill方式を識別し、設定の異なるセッションを取り違えないようにする。
 
 \paragraph{同じ入力への二つの射影}
-LoRAは既存の射影に低ランクの補正を足す。列ベクトル表記で補正を $B(Ax)$ とすると、重みの大きな行列を新しく一枚持たずに済む。12月3日の次の変更では、注意のQ側とKV側の補正が同じ正規化済み入力 $x$ を読むことを利用し、二つの補正を対にしてMetalに渡す。共有expertのgateとupにも同じ考えを使う。二つの出力にはそれぞれの係数が必要だが、GPUに仕事を投入する単位はまとめられる。速度差を知るには、同じ重みと入力で個別実行と比較する必要がある。\href{https://github.com/forest1040/ds4/commit/512fb0734657a677ce5754b1dea3f737031d7675}{Cの呼び出し側とMetalの変更差分}
+LoRAは既存の射影に低ランクの補正を足す。列ベクトル表記で補正を $B(Ax)$ とすると、重みの大きな行列を新しく一枚持たずに済む。12月3日の次の変更では、AttentionのQ側とKV側の補正が同じ正規化済み入力 $x$ を読むことを利用し、二つの補正を対にしてMetalに渡す。共有expertのgateとupにも同じ考えを使う。二つの出力にはそれぞれの係数が必要だが、GPUに仕事を投入する単位はまとめられる。速度差を知るには、同じ重みと入力で個別実行と比較する必要がある。\href{https://github.com/forest1040/ds4/commit/512fb0734657a677ce5754b1dea3f737031d7675}{Cの呼び出し側とMetalの変更差分}
 
 \section{候補を選ぶマスクを1ビットにする}
 12月4日の変更では、候補ブロックが有効かどうかを1候補1ビットで保持し、途中状態を次段に渡すときも詰めた行を直接コピーする。候補 $j$ のフラグは、32ビット語の $\lfloor j/32\rfloor$ 番目を読み、その中の $j\bmod32$ ビットを調べれば得られる。例えば $j=37$ は、0始まりで1番目の語の5番目のビットである。1,024候補を各32ビットで持つ模式例は4,096バイト、詰めれば128バイトになる。この比率が適用されるのはフラグ配列で、重みやKV本体の容量は別に数える。\href{https://github.com/forest1040/ds4/blob/2d1d4df770b4f199044521623d7c9cc0fff7945d/metal/dsv41.metal}{Metalのビット判定}
@@ -34,6 +68,42 @@ LoRAは既存の射影に低ランクの補正を足す。列ベクトル表記�
 
 第\ref{ch:loop}章の重み共有ループの数値例と、本節の1ビット候補マスクにおけるビット位置・容量削減は、リポジトリのルートから \codeinline{uv run book/examples/loop_and_mask.py} で検算できる。
 \lstinputlisting[language=Python,columns=fullflexible,keepspaces=true,caption={重み共有ループと1ビット候補マスクの検算}]{examples/loop_and_mask.py}
+
+\section{演習：文脈を32Kから128Kにすると、何MiB増えるか}
+\label{sec:forest-memory}
+同じDeepSeek V4.1 FlashのGGUFを開き、1台のMacで1テキストセッションを使う。ここで $C$ は起動時に確保する最大トークン数であり、既に入力したトークン数とは別である。$1\,\mathrm{K}=1024$、$1\,\mathrm{MiB}=2^{20}$ バイトとする。再帰版と通常版を同じコミット \codeinline{34e4b90} で比較し、アダプタだけを切り替える。Metalの既定のpacked mask・compact carry・BF16索引を使う。
+
+\paragraph{まず紙で数える}
+直近窓は40層それぞれに128行を確保する。1行は512成分を4バイトずつ保持するので、$40\times128\times512\times4=10$ MiB。圧縮履歴には保存先が4組あり、3組は $\lfloor C/2\rfloor+1$ 行、1組は $C+1$ 行を確保する。従って合計行数は
+\[
+ R(C)=3(\lfloor C/2\rfloor+1)+(C+1).
+\]
+例えば32Kなら81,924行である。この $R$ に512成分・4バイトを掛けた分が圧縮KV、128成分・$(4+2)$ バイトを掛けた分が索引のF32表とBF16コピーになる。どの層が表を読むかではなく、何組が実際に割り当てられたかで数える。\href{https://github.com/forest1040/ds4/blob/34e4b901ef4984a8c050a5bbd0a36b16621195a3/ds4.c#L41380-L41395}{直近窓・圧縮KV・索引の確保式}
+
+\paragraph{マスクは「1行のサイズ」×「保存する行数」}
+8位置で1候補、32候補で1語なので、マスク1行は $4\lceil\lceil C/8\rceil/32\rceil$ バイト。以下の2設定ではdecodeの1行、prefillの8,192行、処理途中を引き継ぐcarryの32,768行を数える。32Kでは1行512バイトなので、合計は $512\times40{,}961$ バイトになる。行へのビューは同じ領域を指すため加算しない。\href{https://github.com/forest1040/ds4/blob/34e4b901ef4984a8c050a5bbd0a36b16621195a3/ds4.c#L40973-L41080}{マスクの幅と行数}、\href{https://github.com/forest1040/ds4/blob/34e4b901ef4984a8c050a5bbd0a36b16621195a3/ds4.c#L41398-L41450}{確保とビュー}
+
+\begin{center}\small
+\begin{tabular}{lrrrr}
+\toprule & \multicolumn{2}{c}{32K（MiB）} & \multicolumn{2}{c}{128K（MiB）}\\
+領域 & 通常 & 再帰 & 通常 & 再帰\\\midrule
+ベースGGUF（共通、小計外） & $W$ & $W$ & $W$ & $W$\\
+直近128位置の窓 &10.000&10.000&10.000&10.000\\
+圧縮KV &160.008&160.008&640.008&640.008\\
+索引（F32＋BF16） &60.003&60.003&240.003&240.003\\
+候補マスク &20.000&20.000&80.002&80.002\\
+2周目の窓 &0&3.000&0&3.000\\
+アダプタ重み &0&127.406&0&127.406\\
+ループ専用作業領域 &0&0.393&0&0.393\\\midrule
+対象バッファ小計 &250.011&380.810&970.013&1,100.812\\\bottomrule
+\end{tabular}
+\end{center}
+$W$ は選んだGGUFに依存するベース重みの論理サイズで、通常版と再帰版で1組を使う。再帰版の追加窓は12層分で3 MiB。アダプタの各射影は一括確保した重みへのビューなので、重みを二度足さない。表はテンソルの要求バイト数を合計してから丸めた。共通の作業バッファ、他の索引処理用一時領域、アロケータやOSの消費は小計外であり、実行に必要なRAMや実測ピークとは区別する。\href{https://github.com/forest1040/ds4/blob/34e4b901ef4984a8c050a5bbd0a36b16621195a3/ds4_deepseek41_loop.inc#L6-L69}{アダプタと作業領域の式}、\href{https://github.com/forest1040/ds4/blob/34e4b901ef4984a8c050a5bbd0a36b16621195a3/ds4_deepseek41_loop.inc#L137-L159}{重みビューと2周目の窓}
+
+\begin{exercise}
+通常版で32Kから128Kに変更する場合と、128Kのまま再帰を有効にする場合で、表の小計はそれぞれ何MiB増えるか。
+\end{exercise}
+\paragraph{解答} 前者は約720.002 MiB、後者は約130.799 MiB。前者は主に履歴と索引の増加、後者は主にアダプタ重みの追加である。再帰版でも圧縮履歴は共有される。\codeinline{uv run book/examples/ds4_memory.py} で、モデルをロードせずに各行と小計を再現できる。
 
 \section{どの効果をどう試すか}
 \begin{center}\small

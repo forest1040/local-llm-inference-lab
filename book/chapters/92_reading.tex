@@ -19,7 +19,7 @@ DeepSeek V4.1 Flash（DS4 / R5-A） & 40層（R5-Aで層24〜35を再適用） &
 \end{notebox}
 
 \section{基礎からモデル動向へ}
-次トークン予測と生成の関係を短く復習するには、なぎ「\href{https://zenn.dev/nagi_dev/articles/llm-basics-you-should-know}{エンジニアが最低限押さえたいLLMの基礎知識}」が入口になる。研究テーマを掘るときは、sue738『\href{https://zenn.dev/sue738/books/llm-research-2025}{2025年衝撃のLLMの最新研究}』の第6章（MoE）、第8章（KVキャッシュ）、第17章（推論時計算）、第28章（投機的デコード）の順に読むと、本書の前半に対応する。Looped Transformerの入門的な背景や論文紹介を日本語でたどるには、解説記事やスライドも手掛かりになる。\cite{acrosblog,sakai,hotate,docswell}
+次トークン予測と生成の関係を短く復習するには、なぎ「\href{https://zenn.dev/nagi_dev/articles/llm-basics-you-should-know}{エンジニアが最低限押さえたいLLMの基礎知識}」が入口になる。研究テーマを掘るときは、sue738『\href{https://zenn.dev/sue738/books/llm-research-2025}{2025年衝撃のLLMの最新研究}』の第6章（MoE）、第8章（KV cache）、第17章（推論時計算）、第28章（speculative decoding）の順に読むと、本書の前半に対応する。Looped Transformerの入門的な背景や論文紹介を日本語でたどるには、解説記事やスライドも手掛かりになる。\cite{acrosblog,sakai,hotate,docswell}
 
 リリースを時系列で確認する資料には「\href{https://qiita.com/ManabuYamamoto/items/7b05e77c82648ef3a2f1}{【2026年11月版】AI Model Chronicle}」がある。「\href{https://qiita.com/camcam/items/af76ca0b9ffe5eae1bf1}{2026年4月のLLMアップデートラッシュを振り返る}」と併読すると、モデルの公開と、それをツールから利用できるようになる時点を分けて追える。「\href{https://qiita.com/advent-calendar/2026/llm}{LLM・LLM活用 Advent Calendar 2026}」は実装事例を探すための索引として使える。
 \section{モデルの外で起きる二つの選択}

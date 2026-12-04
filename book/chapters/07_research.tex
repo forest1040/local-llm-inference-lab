@@ -14,7 +14,7 @@ e=P(x),\quad s_i=R(e,s_{i-1}),\quad p=C(s_r)
 \subsection{公開コードで追う}
 Huginn論文の公開実装は\href{https://github.com/seal-rg/recurrent-pretraining}{recurrent-pretraining}にある。リポジトリの\codeinline{main}ブランチは更新されるため、授業や再現実験でコードを読むときは、論文の版に対応するコミットと設定を記録する。実装では、入力表現を作るPrelude、反復状態を更新するCore、出力を作るCodaをたどり、「何が毎回の入力か」「どのモジュールの重みが共有されるか」「学習時にどの反復へ勾配を流すか」を確認するとよい。ファイル名や関数の形は版により変わるので、特定のブランチで確認していない関数名や勾配処理を一般仕様として扱わない。
 
-推論時のKVキャッシュも重み共有とは別に調べる。公開実装の\href{https://github.com/seal-rg/recurrent-pretraining/blob/main/recpre/raven_modeling_minimal.py}{raven\_modeling\_minimal.py}には、キャッシュを層または反復ステップと系列位置ごとに持つ構成がある。これは当該実装の設計例であり、すべての再帰モデルが同じキャッシュ方式を採るわけではない。
+推論時のKV cacheも重み共有とは別に調べる。公開実装の\href{https://github.com/seal-rg/recurrent-pretraining/blob/main/recpre/raven_modeling_minimal.py}{raven\_modeling\_minimal.py}には、キャッシュを層または反復ステップと系列位置ごとに持つ構成がある。これは当該実装の設計例であり、すべての再帰モデルが同じキャッシュ方式を採るわけではない。
 
 \section{Coconut：連続状態を入力に戻す}
 \href{https://arxiv.org/abs/2412.06769}{Coconut論文}と\href{https://github.com/facebookresearch/coconut}{公式実装}では、言葉として出力する中間推論の代わりに、隠れ状態を連続的な「思考」として次の入力埋め込みへ渡す。\href{https://github.com/facebookresearch/coconut/blob/main/coconut.py}{coconut.py}では、潜在トークンの位置の埋め込みを直前の隠れ状態で置き換える。訓練では文章の推論手順を段階的に潜在状態へ置き換えるカリキュラムを使う。
@@ -31,6 +31,6 @@ Huginnは主に同一トークン列に対する\textbf{深さ}の反復であ�
 \end{itemize}
 
 \begin{exercise}
-共有Coreを4回から8回に増やしたとする。パラメータ数、計算量、KVキャッシュはそれぞれどうなるか。
+共有Coreを4回から8回に増やしたとする。パラメータ数、計算量、KV cacheはそれぞれどうなるか。
 \end{exercise}
 \paragraph{解答} Coreの重みを共有するので、その独立したパラメータ数は増えない。Coreの実行回数が増えるため計算量は増える。KVの大きさはキャッシュ方式に依存し、反復ごとに保持すれば増えうる。共有や削減を行う場合は、その方式と品質への影響を確認する。

@@ -6,19 +6,20 @@ MiniMax-M4とds4を題材に、ローカルLLM推論の理論・実装・性能�
 
 Transformerと次トークン予測に触れた読者向けに、MoEの復習からMiniMax-M4の推論効率と学習方法までを解説する非公式ガイドです。[MiniMaxの技術報告書](https://github.com/MiniMax-AI/MiniMax-M4/blob/main/docs/MiniMax_M4_Technical_Report.pdf)をもとに、理論・アーキテクチャ・基本実装・応用の4部に分けています。
 
-- **理論**　小さな行列で因果的注意を計算し、MoEが選んだ専門家の出力を混合します。
+- **理論**　小さな行列でCausal Self-Attentionを計算し、MoEが選んだ専門家の出力を混合します。
 - **アーキテクチャ**　MSA2の索引と主枝、領域別強化学習と蒸留を追い、比較対象として再帰的深さを学びます。
-- **基本実装**　理論編の例をNumPyで確かめ、長文生成のKVキャッシュとNVMeの読み出しを扱います。
+- **基本実装**　理論編の例をNumPyで確かめ、長文生成のKV cacheとNVMeの読み出しを扱います。
 - **応用**　エージェントの完了時間と成功率を測る方法、評価表の読み方、forest1040/ds4のMetal実装を取り上げます。
 
 ## 手計算をコードで確かめる
 
-リポジトリのルートで実行します。第7章の演習では小さな因果的注意とMoEルーティングを、第3章では索引キーを一つ変えたときの参照先と出力の変化を、第5章・第12章では重み共有ループと1ビット候補マスクを検算します。
+リポジトリのルートで実行します。第7章の演習では小さなCausal Self-AttentionとMoEルーティングを、第3章では索引キーを一つ変えたときの参照先と出力の変化を、第5章・第12章では重み共有ループと1ビット候補マスクを検算します。第12章のメモリ演習では、32K・128Kの通常版と再帰版の確保量を比較します。
 
 ```sh
 uv run book/examples/attention.py
 uv run book/examples/msa2_selection.py
 uv run book/examples/loop_and_mask.py
+uv run book/examples/ds4_memory.py
 ```
 
 ## PDFを再生成する
