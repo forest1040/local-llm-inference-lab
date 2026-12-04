@@ -1,4 +1,4 @@
-\documentclass[a4paper,11pt,openany]{ltjsbook}
+\documentclass[a4paper,11pt,openany,oneside]{ltjsbook}
 \usepackage[margin=18mm]{geometry}
 \usepackage{lmodern,mathtools,booktabs}
 \input{preamble}
@@ -13,13 +13,15 @@
 \addcontentsline{toc}{chapter}{はじめに}
 100万トークンの作業履歴に、数時間前のテスト失敗の記録がある。次の修正を決めるとき、モデルはどうやってその記録を見つけるのだろうか。履歴をどこに保存し、どこを読むか。そして、見つけた手掛かりを使って修正をやり遂げる能力を、どう学ばせるか。MiniMax-M4の技術報告書はこの三つを一緒に扱う。
 
-本書はTransformerのAttentionと次トークン予測に触れた読者を想定する。第I部では、紙の上で注意行列を計算し、MoEが一つのトークンをどの専門家に渡すかを追う。第II部ではこの二種類の選択をM4の構造と学習に結び付け、比較対象として深さ方向に重みを共有するモデルも扱う。第III部では第I部の例を実行し、実機で速度を決めるメモリアクセスに進む。第IV部では、長時間のコード修正を題材に、成功率と待ち時間をどう測るかを考える。
+本書はTransformerのAttentionと次トークン予測に触れた読者を想定する。第I部では、紙の上で注意行列を計算し、MoEが一つのトークンをどの専門家に渡すかを追う。第II部ではこの二種類の選択をM4の構造と学習に結び付け、比較対象として深さ方向に重みを共有するモデルも扱う。第III部では第I部の例を実行し、実機で速度を決めるメモリアクセスに進む。第IV部では、長時間のコード修正を題材に、成功率と待ち時間をどう測るかを考える。なお、本書は公開されている技術報告書・論文・公開実装をもとにまとめた非公式ガイドである。
 
 \section*{手を動かしながら読むには}
 \noindent\begin{tabularx}{\linewidth}{lXX}
 \toprule 確かめたいこと & 紙で追う & コード・評価で確かめる\\\midrule
 読む位置を減らすと何が変わるか & 第\ref{ch:matrix}章で分母と出力を計算 & 第\ref{ch:basic}章で同じ行を選ぶ\\
+索引キーが変わると注意はどう変わるか & 第\ref{ch:msa2}章でブロック選択を計算 & \codeinline{msa2_selection.py}で検算\\
 専門家はどの比率で足されるか & 第\ref{ch:moe}章で選択と混合を分解 & 第\ref{ch:basic}章で共有出力まで照合\\
+同じ層を反復する実装はどう動くか & 第\ref{ch:loop}章で重み共有を整理 & 第\ref{ch:forest}章と\codeinline{loop_and_mask.py}で確認\\
 生成が速いと仕事も早く終わるか & 第\ref{ch:serving}章で待ち時間を分解 & 第\ref{ch:case}章で完了時間と成功を測る\\
 \bottomrule
 \end{tabularx}
@@ -41,6 +43,7 @@
 \input{chapters/10_case}
 \input{chapters/05_eval}
 \input{chapters/11_forest_ds4}
+\bookmarksetup{startatroot}
 \appendix
 \input{chapters/91_ds4}
 \input{chapters/92_reading}

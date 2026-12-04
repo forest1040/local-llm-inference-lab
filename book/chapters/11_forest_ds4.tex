@@ -1,7 +1,7 @@
 \chapter{DeepSeekの層をもう一度通す――forest1040/ds4のMetal実装}
 \label{ch:forest}
 \begin{chaptergoal}
-\cgitem 学習済みの重みを再利用するとき、どの状態を共有し、どの状態を別に保持するかを説明する。\\
+\cgitem 学習済みの重みを再利用するとき、どの状態を共有し、どの状態を別に保持するかを説明する。
 \cgitem 候補マスクのビット圧縮について、メモリ削減と出力の一致を別々に検証する。
 \end{chaptergoal}
 
@@ -31,6 +31,9 @@ LoRAは既存の射影に低ランクの補正を足す。列ベクトル表記�
 この変更には比較しやすい二つの履歴がある。\href{https://github.com/forest1040/ds4/commit/2d1d4df770b4f199044521623d7c9cc0fff7945d}{2d1d4df} はmainの先端にマスク変更を加え、\href{https://github.com/forest1040/ds4/commit/34e4b901ef4984a8c050a5bbd0a36b16621195a3}{34e4b90} は再帰実装とLoRA変更の上にマスク変更を載せている。マスク単独の効果を調べたいときは前者とその親を比較できる。
 
 作者はM3 Ultraで、候補IDとlogits（次トークンの正規化前スコア）を維持しつつ、追跡対象のMetalメモリのピークが128 Kiトークンの文脈で496 MiB、640 Kiトークンの文脈を確保した条件で2.42 GiB減ったと記録している。後者の長さは確保量である。この結果が直接示すのは測定条件下のメモリ削減であり、回答の正答率やSSD帯域はこの測定の対象外である。\href{https://github.com/forest1040/ds4/commit/2d1d4df770b4f199044521623d7c9cc0fff7945d}{コミットの測定記録と追加テスト}
+
+第\ref{ch:loop}章の重み共有ループの数値例と、本節の1ビット候補マスクにおけるビット位置・容量削減は、リポジトリのルートから \codeinline{uv run book/examples/loop_and_mask.py} で検算できる。
+\lstinputlisting[language=Python,columns=fullflexible,keepspaces=true,caption={重み共有ループと1ビット候補マスクの検算}]{examples/loop_and_mask.py}
 
 \section{どの効果をどう試すか}
 \begin{center}\small

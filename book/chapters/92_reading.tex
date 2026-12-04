@@ -1,9 +1,28 @@
 \chapter{日本語で読み進めるための案内}
+\section{本書で扱ったモデルと仕組みの対照表}
+本書には、異なる設計思想や推論エンジンが登場する。混同しやすい用語や仕組みの対応関係を整理するため、主な対象を一つの表にまとめる。
+
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+モデル・実装 & 主な構造 & 疎性・反復の対象 & KV・SSDの扱い & 推論予算と注意点\\\midrule
+MiniMax-M4 & 68層（先頭4層密、64層MoE） & 384専門家から上位4個＋共有1個；MSA2で最大128ブロック & 128ヘッドでKV共有；MFlashKVで実行中の履歴をSSDへ退避し先読み & 5段階のeffort設定。再帰的深さの採用とは同一視しない\\
+Ouro-2.6B & 24層・4ステップの再帰構造 & 同じ層ブロックを最大4回反復（重み共有） & モデル設定で適応終了を指定可能（vLLMでは全ステップ実行） & ループ回数・停止閾値。記事記載の層数とモデルカードの差異に注意\\
+Huginn-0125 & Prelude・共有Core・Coda & 同一トークン列に対してCoreを反復適用 & 実装により反復ステップと位置ごとにキャッシュを保持 & 反復数増加で独立重みは増えないが演算時間とKV容量は増えうる\\
+Coconut & 隠れ状態の継続入力 & 次の入力埋め込みへ潜在状態を直接渡す & 言語トークンを出さず連続表現で段階推論 & 内部状態が人間可読な思考文に対応する保証はない\\
+DeepSeek V4.1 Flash（DS4 / R5-A） & 40層（R5-Aで層24〜35を再適用） & 選択専門家の量子化；1ビット候補マスク圧縮 & プレフィックスのディスクKV保存・専門家重みのSSDストリーミング & LoopCD係数（$\omega$）やマスク変更の寄与は条件を揃えて分離計測する\\\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{notebox}
+用語の区別：（1）第\ref{ch:moe}章の「FFN専門家」は層内の部品であり、第4章のMOPDにおける「領域教師」は事後学習用に訓練したモデル全体である。（2）MFlashKVは進行中の長い文脈で参照する過去KVをSSDから先読みする仕組みであり、DS4のディスクKV保存は別リクエストや再起動後に共通プレフィックスを再利用する仕組みである。（3）CoTの出力長、LoopLMの反復回数、M4のeffort設定はいずれも推論計算を増やす手段だが、実装と観測指標が異なる。
+\end{notebox}
+
 \section{基礎からモデル動向へ}
-次トークン予測と生成の関係を短く復習するには、なぎ「\href{https://zenn.dev/nagi_dev/articles/llm-basics-you-should-know}{エンジニアが最低限押さえたいLLMの基礎知識}」が入口になる。研究テーマを掘るときは、sue738『\href{https://zenn.dev/sue738/books/llm-research-2025}{2025年衝撃のLLMの最新研究}』の第6章（MoE）、第8章（KVキャッシュ）、第17章（推論時計算）、第28章（投機的デコード）の順に読むと、本書の前半に対応する。
+次トークン予測と生成の関係を短く復習するには、なぎ「\href{https://zenn.dev/nagi_dev/articles/llm-basics-you-should-know}{エンジニアが最低限押さえたいLLMの基礎知識}」が入口になる。研究テーマを掘るときは、sue738『\href{https://zenn.dev/sue738/books/llm-research-2025}{2025年衝撃のLLMの最新研究}』の第6章（MoE）、第8章（KVキャッシュ）、第17章（推論時計算）、第28章（投機的デコード）の順に読むと、本書の前半に対応する。Looped Transformerの入門的な背景や論文紹介を日本語でたどるには、解説記事やスライドも手掛かりになる。\cite{acrosblog,sakai,hotate,docswell}
 
 リリースを時系列で確認する資料には「\href{https://qiita.com/ManabuYamamoto/items/7b05e77c82648ef3a2f1}{【2026年11月版】AI Model Chronicle}」がある。「\href{https://qiita.com/camcam/items/af76ca0b9ffe5eae1bf1}{2026年4月のLLMアップデートラッシュを振り返る}」と併読すると、モデルの公開と、それをツールから利用できるようになる時点を分けて追える。「\href{https://qiita.com/advent-calendar/2026/llm}{LLM・LLM活用 Advent Calendar 2026}」は実装事例を探すための索引として使える。
 \section{モデルの外で起きる二つの選択}
-「\href{https://qiita.com/fukukei23/items/bafb0eac4c29ae30469e}{月間27億トークンを処理したLLMルーティングの実運用レポート}」は、複数のモデルに仕事を振り分ける運用事例である。一つの依頼をどのサービスに渡すかは、料金、利用制限、失敗時の切り替えも含めたアプリケーション側の判断になる。その依頼の各トークンについて、どのFFNを使うかを学習済みの重みで決めるのが第\ref{ch:moe}章のMoEルーターである。二つの選択は同じシステム内で共存できる。
+「\href{https://qiita.com/fukukei23/items/bafb0eac4c29ae30469e}{月間27億トークンを処理したLLMルーティングの実運用レポート}」は、複数のモデルに仕事を振り分ける運用事例である。一つの依頼をどのサービスに渡すかは、料金、利用制限、失敗時の切り替えも含めたアプリケーション側の判断になる。その依頼の各トークンについて、どのFFNを使うかを学習済みの重みで決めるのが第\ref{ch:moe}章のMoEルータである。二つの選択は同じシステム内で共存できる。
 
 「\href{https://zenn.dev/76hata/articles/localllm-rag-2026-assessment}{LocalLLMの現状とRAGとの組み合わせで何が変わるか}」は、手元で動かすモデルと外部資料の検索を組み合わせる導入例を扱う。例えば社内規程の質問では、RAGが社内文書から候補の条項を取り出し、プロンプトに含める。その入力のどこをどの層が参照するかがMSA2の仕事である。必要な条項が検索段階で漏れれば、モデルの文脈長を延ばしても、その条項を入力から参照することはできない。

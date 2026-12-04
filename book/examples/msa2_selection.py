@@ -1,4 +1,11 @@
-"""索引の代表キーを一つ変え、選択ブロックと主枝の出力を検算する。"""
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
+"""索引の代表キーを一つ変え、選択ブロックと主枝の出力を検算する。
+
+uv run book/examples/msa2_selection.py で実行。
+"""
 from math import exp, isclose, log
 
 # 各行が1ブロック。索引のクエリと主枝のクエリはどちらも1。

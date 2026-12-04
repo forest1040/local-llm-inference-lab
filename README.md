@@ -1,6 +1,6 @@
 # Local LLM Inference Lab
 
-ds4を軸に、ローカルLLM推論の理論・実装・性能を学ぶ日本語の解説書と実験コードです。
+MiniMax-M4とds4を題材に、ローカルLLM推論の理論・実装・性能を学ぶ日本語の解説書と実験コードです。
 
 **[日本語の解説書を読む（PDF）](book/MiniMaxM4_Guide.pdf)**
 
@@ -13,11 +13,12 @@ Transformerと次トークン予測に触れた読者向けに、MoEの復習か
 
 ## 手計算をコードで確かめる
 
-リポジトリのルートで実行します。第3章の演習では、索引キーを一つ変えたときに注意の参照先と出力がどう変わるかを比較します。
+リポジトリのルートで実行します。第7章の演習では小さな因果的注意とMoEルーティングを、第3章では索引キーを一つ変えたときの参照先と出力の変化を、第5章・第12章では重み共有ループと1ビット候補マスクを検算します。
 
 ```sh
 uv run book/examples/attention.py
 uv run book/examples/msa2_selection.py
+uv run book/examples/loop_and_mask.py
 ```
 
 ## PDFを再生成する
