@@ -1,0 +1,9 @@
+\chapter{日本語で読み進めるための案内}
+\section{基礎からモデル動向へ}
+次トークン予測と生成の関係を短く復習するには、なぎ「\href{https://zenn.dev/nagi_dev/articles/llm-basics-you-should-know}{エンジニアが最低限押さえたいLLMの基礎知識}」が入口になる。研究テーマを掘るときは、sue738『\href{https://zenn.dev/sue738/books/llm-research-2025}{2025年衝撃のLLMの最新研究}』の第6章（MoE）、第8章（KVキャッシュ）、第17章（推論時計算）、第28章（投機的デコード）の順に読むと、本書の前半に対応する。
+
+リリースを時系列で確認する資料には「\href{https://qiita.com/ManabuYamamoto/items/7b05e77c82648ef3a2f1}{【2026年11月版】AI Model Chronicle}」がある。「\href{https://qiita.com/camcam/items/af76ca0b9ffe5eae1bf1}{2026年4月のLLMアップデートラッシュを振り返る}」と併読すると、モデルの公開と、それをツールから利用できるようになる時点を分けて追える。「\href{https://qiita.com/advent-calendar/2026/llm}{LLM・LLM活用 Advent Calendar 2026}」は実装事例を探すための索引として使える。
+\section{モデルの外で起きる二つの選択}
+「\href{https://qiita.com/fukukei23/items/bafb0eac4c29ae30469e}{月間27億トークンを処理したLLMルーティングの実運用レポート}」は、複数のモデルに仕事を振り分ける運用事例である。一つの依頼をどのサービスに渡すかは、料金、利用制限、失敗時の切り替えも含めたアプリケーション側の判断になる。その依頼の各トークンについて、どのFFNを使うかを学習済みの重みで決めるのが第\ref{ch:moe}章のMoEルーターである。二つの選択は同じシステム内で共存できる。
+
+「\href{https://zenn.dev/76hata/articles/localllm-rag-2026-assessment}{LocalLLMの現状とRAGとの組み合わせで何が変わるか}」は、手元で動かすモデルと外部資料の検索を組み合わせる導入例を扱う。例えば社内規程の質問では、RAGが社内文書から候補の条項を取り出し、プロンプトに含める。その入力のどこをどの層が参照するかがMSA2の仕事である。必要な条項が検索段階で漏れれば、モデルの文脈長を延ばしても、その条項を入力から参照することはできない。

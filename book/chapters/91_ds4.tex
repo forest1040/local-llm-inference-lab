@@ -1,0 +1,65 @@
+\chapter{DS4とSSD活用を読み比べる}
+\begin{chaptergoal}
+\cgitem DwarfStar 4（DS4）の役割とMiniMax-M4との関係を理解する。\\
+\cgitem 量子化、カーネル融合、SSD活用がそれぞれ何の費用を減らすかを説明する。\\
+\cgitem プリフィル、生成、サーバ応答の性能を測定条件と合わせて読む。
+\end{chaptergoal}
+
+\section{DS4は何をするソフトウェアか}
+この付録は上流の設計を扱う。上流の実装から派生した再帰的深さと候補マスク圧縮の事例は第\ref{ch:forest}章で追える。
+DS4（DwarfStar 4）は、antirez氏らによるローカル推論エンジンである。DeepSeek V4 Flash向けの実装として始まり、2026年11月3日の上流コミット \codeinline{b3f5018} では、DeepSeek V4.1 Flash、GLM 5系、Qwen3.8 Flash Nextなども扱う。Metal、CUDA、ROCmの対応範囲はモデルごとに異なる。DS4は対応するGGUFモデルファイルから重みを読み込み、デコードやAPIサーバの処理を行う。本書では、MiniMax-M4とは別のモデルをローカル環境で動かす実装例として扱う。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/README.md}{上流README（コミット固定）}
+
+Apple Silicon向けの公式ガイドは、DeepSeek V4 Flash Q2の出発点として、64 GBならSSDストリーミング、96 GBなら文脈と他のアプリの余地を残した実行を示している。V4.1 Flashの必要容量は別である。モデルのファイルサイズに加えて、KVキャッシュや作業領域も収容する。2台の128 GB Macで使う専門家分割は、各機に重みの一部を常駐させる別の構成である。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/METAL.md}{上流のMetalガイド}
+
+\section{重みの量子化からMetalカーネルまで}
+
+第\ref{ch:moe}章では、各トークンが選んだ専門家だけを実行する構造を見た。DS4のDeepSeek V4 Flash Q2では、ルーティング対象専門家のゲート射影と上方射影を \codeinline{IQ2_XXS}、下方射影を \codeinline{Q2_K} で保存する。校正データから得る重要度情報（imatrix）がルーティング対象専門家の量子化を導き、その他の成分にはより高い精度を残す。\codeinline{Q2} は配布ファイル全体の呼び名であり、テンソルごとの格納形式は上流のモデルガイドに記載されている。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/MODELS.md}{上流のモデルガイド}
+
+Metalの \codeinline{block_iq2_xxs} は256重み相当を16ビットのスケール1個と16ビットの符号化語32個で保持する。1ブロックは $2+32\times2=66$ バイト、重み1個当たり $66\times8/256=2.0625$ ビットになる。比較用に同じ256個を16ビットで並べると512バイトである。この計算は1ブロックの格納量であり、実行時の内積では符号化語からテーブルを引き、符号とスケールも反映する。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/metal/moe.metal#L407-L410}{Metalのブロック定義}
+
+\paragraph{例}
+単一トークンのデコード経路の一つに、選択済みの専門家IDから重みの行を指定し、ゲート射影と上方射影の内積を同じ入力から計算するカーネルがある。各SIMDグループは部分和を \codeinline{simd_sum} で集約し、続けてSwiGLUとルーティング重みを適用する。たとえば、内積の結果がゲート $g=1$、上方 $u=3$、クリップの上限が $c=2$、ルーティング重みが $w=0.25$ なら、中間ベクトルの当該成分は
+\[
+  w\,\operatorname{SiLU}(\min(g,c))\,\operatorname{clip}(u,-c,c)
+  =0.25\cdot\frac{1}{1+\exp(-1)}\cdot 2\simeq 0.366
+\]
+となる。次に下方射影がこの中間ベクトルを使う。ここでの融合は射影の結果を同じカーネル内で活性化へ渡し、独立した活性化カーネルの起動とゲート・上方の再読み出しを省く。入力の形状や量子化形式によって呼ばれるカーネルは変わる。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/metal/moe.metal#L3718-L3868}{Metalのゲート・上方射影と活性化}
+
+\section{SSDの三つの役割}
+同じ「SSDを使う」という説明でも、保存するものが異なる。
+\begin{description}
+\item[MiniMax-M4のMFlashKV] 実行中の長い文脈のKVキャッシュをSSD側に置き、各層の注意計算が選んだ部分を読み出す。目的は、進行中の推論に必要な履歴をHBM容量の制約の下で扱うことにある。\cite[3.3.2節]{minimax-m4}
+\item[DS4のディスクKV保存] 計算済みのプレフィックスの状態を保存し、後のリクエストや再起動後に復元する。サーバはまず現在のトークン列との共通プレフィックス、次にディスク上の互換性のあるレンダリング済みテキストのプレフィックスを試し、その先の部分をプリフィルする。DeepSeekではサンプリングしたツール呼び出しの表記も対応するIDで再利用でき、クライアント側でJSONの空白などが変わって起きる再トークン化を避けやすい。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/SERVER.md#disk-kv-cache}{上流のサーバガイド}
+\item[DS4の専門家重みストリーミング] ルーティング対象専門家を一定の容量までメモリに保持し、キャッシュにない専門家の重みをGGUFから読み込む。その他の重み、活性化、作業領域、文脈のメモリは別途必要である。生成速度はSSDの性能とキャッシュミスに左右される。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/SSD_STREAMING.md}{上流のSSDストリーミングガイド}
+\end{description}
+
+例えば長い共通の指示文を持つ二つの質問では、DS4のディスクKV保存は一つ目で計算した共通部分の再利用に役立つ。一方、専門家ストリーミングは両質問で必要になるモデル重みの収容方法である。MFlashKVは、処理中の長い履歴から注意計算に必要なKVを取得する設計であり、同じ先頭文を再利用することとは別の目的を持つ。
+
+\section{MacとDGX Sparkの測定を読む}
+
+上流が掲載したDeepSeek V4 Flash Q2の測定は、2,048トークンずつ文脈を伸ばし、各点で決定的な貪欲選択により128トークンを生成する。ここでのプリフィル速度は、その点で新しく追加した2,048トークンの処理速度である。文脈32,768トークンの点では、128 GBのM5 Maxでプリフィル557.04、生成34.36トークン毎秒、128 GBのDGX Sparkでプリフィル855.94、生成14.43トークン毎秒と記録されている。入力を読む段階と続きを生成する段階で両構成の順位が入れ替わる。単体カーネルの速さ、APIの先頭トークン到着時間、複数セッションの合計生成速度を読むときは測定の開始点と終了点も確認する。\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/PERFORMANCE.md}{上流の測定条件と記録}
+
+noguchi-shoji氏の2026年5月19日の英語版記事は、当時の上流のDGX Sparkでの13.75トークン毎秒を出発点に、別ブランチで複数セッションの射影を一緒に処理し、重みの読み出しを共有した実験を記録している。短い入力や異なる最適化設定が使われており、記事中の当時の上流値と実験値では条件が異なる。さらに、ベンチマーク内でバッチ対応の関数を高速化しても、当時のHTTPサーバは独立リクエストを直列処理しており、4件を並行送信した時の総時間は36.29秒、順次送信では36.31秒だった。ベンチマークの改善がリクエストに届くには、サーバのスケジューラもその実行経路を呼ぶ必要がある。コミット \codeinline{b3f5018} の上流では、サーバは複数セッションを設定でき、一部のMetalやCUDAマルチGPU構成でデコードのバッチをまとめて計算する。単体SparkのCUDA構成はセッションごとに実行するフォールバックである。\href{https://note.com/ngc_shj/n/n505c3ea0f3f9?hl=en}{DGX Sparkでの実験記録}、\href{https://github.com/antirez/ds4/blob/b3f50180ec2c7324892be1f50bc83555ccb8d5e7/docs/SERVER.md#multiple-sessions}{上流の複数セッション対応}
+
+NVIDIA Developer Forumsの2026年5月10日の投稿は、DS4の混合量子化から着想を得た、有志によるvLLM向けの重みと実装の移植を説明する。投稿者は単体DGX Sparkで生成を確認し、初期報告では2トークン毎秒未満としている。この報告の実行エンジンはvLLMであり、上流のDS4 CUDAバックエンドについては上記の上流資料が対応する。\href{https://forums.developer.nvidia.com/t/deepseekv4-flash-hybrid-quant-1x-dgx-spark-antirezs-optimized-128-gb-mlx-recipe-ported-to-vllm-for-gb10/369584}{投稿者によるvLLM移植の報告}
+
+\begin{exercise}
+2件のリクエストを送ったとき、モデル本体の生成区間は1件あたり10秒、プリフィルは1件あたり5秒とする。待ち時間と出力転送を除き、サーバが全段階を順番に実行する場合と、プリフィルは順番のまま生成だけを同時に10秒で終える場合とで、2件完了までの時間を比べよ。
+\end{exercise}
+\paragraph{解答}
+順次実行は $2(5+10)=30$ 秒。プリフィルを2件処理してから生成をまとめる構成は $2\times5+10=20$ 秒。両件の出力トークン数が同じなら、生成区間の合計生成速度は2倍になり、全体の合計処理速度は $30/20=1.5$ 倍になる。個別の先頭トークン到着時刻を求めるには、プリフィル完了後にどの時点でバッチを組むかも必要である。
+
+\section{英語でさらに読む}
+\begin{itemize}
+\item 2026年5月22日のDeep News記事は、Macでの実行例と、ツール呼び出し表記の保存・再生、ディスクKVによるセッション再利用の目的を概説する。記事が説明する起動条件と対応モデルは当時のものである。\href{https://yage.ai/share/ds4-deepseek-v4-flash-mac-en-20260522.html}{How to Run DeepSeek V4 Flash Locally on Mac}
+\item 公開当初のHacker Newsでは、antirez氏が専門家の下方射影にも小さいビット幅を選びつつゲート・上方射影とは別の量子化を使うことや、コーディングエージェントの長い入力で初回プリフィルが効いてくることを説明している。後のHacker Newsでは、投稿者が共有ライブラリ化した自身のフォークとGoバインディングを紹介している。\href{https://news.ycombinator.com/item?id=48050751}{公開当初の議論}、\href{https://news.ycombinator.com/item?id=49936575}{後の議論と派生プロジェクト}
+\item Redditの一つのスレッドは、複数バックエンドを紹介する第三者の案内サイトを取り上げ、別のスレッドでは512 GBのM3 Ultra利用者が平均35トークン毎秒と報告している。後者の値には上流の測定と揃ったプロンプト、文脈長、量子化条件が記載されていないため、個別の運用例として読む。\href{https://www.reddit.com/r/LocalLLaMA/comments/1wwbpli/}{案内サイトの議論}、\href{https://www.reddit.com/r/LocalLLaMA/comments/1vqswsh/}{M3 Ultraでの利用報告}
+\end{itemize}
+
+\section{日本語の解説と一次資料}
+\begin{itemize}
+\item DS4の一次資料：\href{https://github.com/antirez/ds4}{リポジトリとREADME}、\href{https://github.com/antirez/ds4/blob/main/ds4_kvstore.c}{KV保存コード}、\href{https://github.com/antirez/ds4/blob/main/ds4_ssd.c}{SSD関連コード}。
+\item ソース解説：加藤氏の\href{https://qiita.com/yoshiyakato/items/cb05b582d5563ca95771}{設計全体}、\href{https://qiita.com/yoshiyakato/items/4678be0e7860ddb444ec}{量子化}、\href{https://qiita.com/yoshiyakato/items/84f9bf6c42aa16f1f881}{ディスクKVキャッシュ}、\href{https://qiita.com/yoshiyakato/items/a8234908f411fd36b370}{周辺ツール}。
+\item 量子化と実装調査：\href{https://qiita.com/sukimaengineer/items/54a1d65ed99db595b593}{Dwarf Star量子化版の調査}、\href{https://qiita.com/sukimaengineer/items/2d107c33909ed2ac3ca9}{当時の実装調査とプリフィル・SSDストリーミングの改造案}。
+\item 利用例：\href{https://www.techno-edge.net/article/2026/05/10/5049.html}{TechnoEdgeのMacでの実行例}、\href{https://syusodo.co.jp/tech-blog/articles/repo-antirez-ds4}{秋霜堂のDS4解説}、\href{https://recruit.group.gmo/engineer/jisedai/blog/claude-code-deepseek-v4-flash-dwarfstar4/}{GMOによるClaude Codeとの接続例}。
+\end{itemize}

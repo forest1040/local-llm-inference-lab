@@ -1,0 +1,54 @@
+\chapter{DeepSeekの層をもう一度通す――forest1040/ds4のMetal実装}
+\label{ch:forest}
+\begin{chaptergoal}
+\cgitem 学習済みの重みを再利用するとき、どの状態を共有し、どの状態を別に保持するかを説明する。\\
+\cgitem 候補マスクのビット圧縮について、メモリ削減と出力の一致を別々に検証する。
+\end{chaptergoal}
+
+2026年12月3〜4日の\href{https://github.com/forest1040/ds4/branches}{開発ブランチ}には、第II部で読んだ再帰的深さを、既存のDeepSeek V4.1 Flashの量子化重みで試す例がある。さらに、長い入力を扱うMetal実装の候補マスクを小さくする変更が続いた。調査時のフォークの\codeinline{main}先端は11月3日の\codeinline{b3f5018}。以下では、12月の変更を読めるよう、実際に差分を確認したコミットにリンクした。
+
+\section{40層のうち12層をもう一度使う}
+12月3日の変更は、公開済みのR5-Aアダプタをds4で使えるようにしたものだ。元のGGUFはそのまま使い、アダプタを有効にした単一のMetalテキストセッションで次の順に処理する。番号はソースと同じ0始まりである。\href{https://github.com/forest1040/ds4/blob/512fb0734657a677ce5754b1dea3f737031d7675/docs/DEEPSEEK41_LOOP.md}{実験仕様と検証手順}
+
+\begin{center}
+\begin{tikzpicture}[>=Stealth,b/.style={draw,rounded corners,align=center,font=\small,inner sep=5pt}]
+\node[b] (pre) at (0,0) {層0〜23};
+\node[b] (one) at (3,0) {層24〜35\\1回目};
+\node[b,fill=blue!8] (two) at (6,0) {層24〜35\\2回目};
+\node[b] (tail) at (9,0) {層36〜39\\アダプタ適用};
+\draw[->] (pre)--(one); \draw[->] (one)--(two); \draw[->] (two)--(tail);
+\end{tikzpicture}
+\end{center}
+
+物理層は40組でも、1トークンで層を通る回数は $24+12+12+4=52$ 回になる。これは訪問回数の計算であり、生成時間がちょうど $52/40$ 倍になるとは限らない。2回目は圧縮KVを1回目と共有しつつ、直近128トークンのスライディングウィンドウは自分用に持つ。同じ層でも受け取る隠れ状態は変わるため、利用する履歴をどこまで共有するかも実装仕様になる。ディスクに保存する際は、GGUF・アダプタの内容・LoopCDの係数・prefill方式を識別し、設定の異なるセッションを取り違えないようにする。
+
+\paragraph{同じ入力への二つの射影}
+LoRAは既存の射影に低ランクの補正を足す。列ベクトル表記で補正を $B(Ax)$ とすると、重みの大きな行列を新しく一枚持たずに済む。12月3日の次の変更では、注意のQ側とKV側の補正が同じ正規化済み入力 $x$ を読むことを利用し、二つの補正を対にしてMetalに渡す。共有expertのgateとupにも同じ考えを使う。二つの出力にはそれぞれの係数が必要だが、GPUに仕事を投入する単位はまとめられる。速度差を知るには、同じ重みと入力で個別実行と比較する必要がある。\href{https://github.com/forest1040/ds4/commit/512fb0734657a677ce5754b1dea3f737031d7675}{Cの呼び出し側とMetalの変更差分}
+
+\section{候補を選ぶマスクを1ビットにする}
+12月4日の変更では、候補ブロックが有効かどうかを1候補1ビットで保持し、途中状態を次段に渡すときも詰めた行を直接コピーする。候補 $j$ のフラグは、32ビット語の $\lfloor j/32\rfloor$ 番目を読み、その中の $j\bmod32$ ビットを調べれば得られる。例えば $j=37$ は、0始まりで1番目の語の5番目のビットである。1,024候補を各32ビットで持つ模式例は4,096バイト、詰めれば128バイトになる。この比率が適用されるのはフラグ配列で、重みやKV本体の容量は別に数える。\href{https://github.com/forest1040/ds4/blob/2d1d4df770b4f199044521623d7c9cc0fff7945d/metal/dsv41.metal}{Metalのビット判定}
+
+この変更には比較しやすい二つの履歴がある。\href{https://github.com/forest1040/ds4/commit/2d1d4df770b4f199044521623d7c9cc0fff7945d}{2d1d4df} はmainの先端にマスク変更を加え、\href{https://github.com/forest1040/ds4/commit/34e4b901ef4984a8c050a5bbd0a36b16621195a3}{34e4b90} は再帰実装とLoRA変更の上にマスク変更を載せている。マスク単独の効果を調べたいときは前者とその親を比較できる。
+
+作者はM3 Ultraで、候補IDとlogits（次トークンの正規化前スコア）を維持しつつ、追跡対象のMetalメモリのピークが128 Kiトークンの文脈で496 MiB、640 Kiトークンの文脈を確保した条件で2.42 GiB減ったと記録している。後者の長さは確保量である。この結果が直接示すのは測定条件下のメモリ削減であり、回答の正答率やSSD帯域はこの測定の対象外である。\href{https://github.com/forest1040/ds4/commit/2d1d4df770b4f199044521623d7c9cc0fff7945d}{コミットの測定記録と追加テスト}
+
+\section{どの効果をどう試すか}
+\begin{center}\small
+\begin{tabularx}{\linewidth}{lXX}
+\toprule 確かめる対象 & 固定する条件・比較する構成 & 記録する値\\\midrule
+再帰とアダプタ & 同一GGUF・課題・サンプリングで、通常版、R5-A（$\omega=0$）、R5-A（$\omega=0.3$）を比較 & 課題得点、出力長、完了時間、生成速度。後二者の差はLoopCD係数の効果を調べる。\\
+prefillの実行順 & 同一アダプタで逐次処理と層0〜23の層主導prefillを比較 & 入力処理時間、次トークンの一致、予測分布のKLダイバージェンス。\\
+候補マスク & 同じブランチの変更前後で、入力長と割当容量を固定 & 候補ID、logits、追跡対象のMetalメモリのピーク。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+本書の確認では、\codeinline{34e4b90} の変換器テストを \codeinline{uv run --no-project gguf-tools/tests/test_deepseek41_loop.py} で実行し、合成テンソルを使う5件が通った。このテストで確認するのはアダプタデータの読み出しや転置などである。実モデルによる生成の比較は上表の別の実験になる。アダプタ公開元の成績を、量子化やベース重みが異なるこのGGUFでの改善量に読み替えることはできない。\href{https://github.com/forest1040/ds4/tree/34e4b901ef4984a8c050a5bbd0a36b16621195a3}{確認したソース一式}
+
+\paragraph{もう一つのモデル対応}
+12月3日の別ブランチには、Inkling 2 SmallのGGUFをMetalで実行する変更もある。こちらのSmallは48個の物理層を1回ずつ通る。層0〜39と40〜47でexpertの量子化形式が変わるため、ローダとMetal側の両方が重みの形式に対応する。同じエンジンの対応モデルでも、層の訪問順と重みの読み方はモデルごとに確認する必要がある。\href{https://github.com/forest1040/ds4/blob/a2f658cf9dce04bed132d73fe8b27a68ddfcca46/docs/INKLING2.md}{Inkling 2 Smallの構成と実行条件}
+
+\begin{exercise}
+通常版と「再帰＋マスク圧縮」の二つだけを比べてメモリが減ったとする。再帰がメモリを節約したと言えるか。
+\end{exercise}
+\paragraph{解答例} 二つの変更が同時に入っているため寄与を分離できない。まずmainとマスクだけを加えた版を比較し、次に再帰版とその上にマスクを加えた版を比較する。文脈の確保量と入力長、計測対象のメモリをそろえると、各構成で圧縮が何バイト節約したかを求められる。

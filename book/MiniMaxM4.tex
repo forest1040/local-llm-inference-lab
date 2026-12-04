@@ -1,0 +1,49 @@
+\documentclass[a4paper,11pt,openany]{ltjsbook}
+\usepackage[margin=18mm]{geometry}
+\usepackage{lmodern,mathtools,booktabs}
+\input{preamble}
+\setcounter{tocdepth}{1}
+\title{MiniMax-M4 技術解説書\\[0.6em]\large MoEから読み解く長文推論・強化学習・推論システム}
+\author{技術報告書を読むための日本語ガイド}
+\date{2026年12月4日}
+\begin{document}
+\frontmatter
+\maketitle
+\chapter*{はじめに}
+\addcontentsline{toc}{chapter}{はじめに}
+100万トークンの作業履歴に、数時間前のテスト失敗の記録がある。次の修正を決めるとき、モデルはどうやってその記録を見つけるのだろうか。履歴をどこに保存し、どこを読むか。そして、見つけた手掛かりを使って修正をやり遂げる能力を、どう学ばせるか。MiniMax-M4の技術報告書はこの三つを一緒に扱う。
+
+本書はTransformerのAttentionと次トークン予測に触れた読者を想定する。第I部では、紙の上で注意行列を計算し、MoEが一つのトークンをどの専門家に渡すかを追う。第II部ではこの二種類の選択をM4の構造と学習に結び付け、比較対象として深さ方向に重みを共有するモデルも扱う。第III部では第I部の例を実行し、実機で速度を決めるメモリアクセスに進む。第IV部では、長時間のコード修正を題材に、成功率と待ち時間をどう測るかを考える。
+
+\section*{手を動かしながら読むには}
+\noindent\begin{tabularx}{\linewidth}{lXX}
+\toprule 確かめたいこと & 紙で追う & コード・評価で確かめる\\\midrule
+読む位置を減らすと何が変わるか & 第\ref{ch:matrix}章で分母と出力を計算 & 第\ref{ch:basic}章で同じ行を選ぶ\\
+専門家はどの比率で足されるか & 第\ref{ch:moe}章で選択と混合を分解 & 第\ref{ch:basic}章で共有出力まで照合\\
+生成が速いと仕事も早く終わるか & 第\ref{ch:serving}章で待ち時間を分解 & 第\ref{ch:case}章で完了時間と成功を測る\\
+\bottomrule
+\end{tabularx}
+\tableofcontents
+\mainmatter
+\part{理論}
+\input{chapters/00_matrix}
+\input{chapters/01_moe}
+\part{アーキテクチャ}
+\input{chapters/02_attention}
+\input{chapters/04_training}
+\input{chapters/06_loop}
+\input{chapters/07_research}
+\part{基本実装}
+\input{chapters/09_basic}
+\input{chapters/03_serving}
+\input{chapters/08_ssd}
+\part{応用}
+\input{chapters/10_case}
+\input{chapters/05_eval}
+\input{chapters/11_forest_ds4}
+\appendix
+\input{chapters/91_ds4}
+\input{chapters/92_reading}
+\backmatter
+\input{chapters/99_refs}
+\end{document}
