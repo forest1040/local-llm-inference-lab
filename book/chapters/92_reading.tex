@@ -10,7 +10,8 @@ MiniMax-M4 & 68層（先頭4層密、64層MoE） & 384専門家から上位4個�
 Ouro-2.6B & 24層・4ステップの再帰構造 & 同じ層ブロックを最大4回反復（重み共有） & モデル設定で適応終了を指定可能（vLLMでは全ステップ実行） & ループ回数・停止閾値。記事記載の層数とモデルカードの差異に注意\\
 Huginn-0125 & Prelude・共有Core・Coda & 同一トークン列に対してCoreを反復適用 & 実装により反復ステップと位置ごとにキャッシュを保持 & 反復数増加で独立重みは増えないが演算時間とKV容量は増えうる\\
 Coconut & 隠れ状態の継続入力 & 次の入力埋め込みへ潜在状態を直接渡す & 言語トークンを出さず連続表現で段階推論 & 内部状態が人間可読な思考文に対応する保証はない\\
-DeepSeek V4.1 Flash（DS4 / R5-A） & 40層（R5-Aで層24〜35を再適用） & 選択専門家の量子化；1ビット候補マスク圧縮 & プレフィックスのディスクKV保存・専門家重みのSSDストリーミング & LoopCD係数（$\omega$）やマスク変更の寄与は条件を揃えて分離計測する\\\bottomrule
+DeepSeek V4.1 Flash（DS4 / R5-A） & 40層（R5-Aで層24〜35を再適用） & 選択専門家の量子化；1ビット候補マスク圧縮 & プレフィックスのディスクKV保存・専門家重みのSSDストリーミング & LoopCD係数（$\omega$）やマスク変更の寄与は条件を揃えて分離計測する\\
+DeepSeek V4.1 Flash（TensorFold: ANE＋LatentLoop） & 40層＋Engram＋3層DSpark MTP & prefill（128行以上）でGPU選択専門家とANE共有専門家を並列実行；\codeinline{<think>} で上位$K$埋め込み混合 & \codeinline{IOSurface} ゼロコピー共有；\codeinline{<think>} 直前の離散KVのみプロンプトキャッシュ再利用 & 1〜16行decodeはGPU融合が優位；潜在CoTは \codeinline{RMS=pre} でノルム縮小を防ぎDSparkとの損益分岐で採否を決める\\\bottomrule
 \end{tabularx}
 \end{center}
 

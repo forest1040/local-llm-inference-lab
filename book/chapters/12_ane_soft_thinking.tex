@@ -1,0 +1,166 @@
+\chapter{GPUとNeural Engineの並列分業と潜在空間CoT――TensorFoldでの実測}
+\label{ch:ane-soft}
+\begin{chaptergoal}
+\cgitem 同じSoC上の別演算器（GPUとNeural Engine）にMoEの一部を渡すとき、prefillとdecodeで採算が逆転する理由を時間内訳と空間幅制約から説明する。
+\cgitem FP8重みの無誤差FP16展開、Clamped-SwiGLUの値域制限、Metal 4のキュー境界待機を踏まえた並列パイプラインを読む。
+\cgitem 追加学習なしの潜在空間CoT（Soft Thinking）で埋め込みノルムが縮む理由と、投機デコード（DSpark MTP）に対する損益分岐式を導出し、$2\times2$実験で要因を分離する。
+\end{chaptergoal}
+
+第\ref{ch:forest}章では \codeinline{forest1040/ds4} を題材に、同じ物理層をもう一度通す再帰的深さと候補マスク圧縮を追った。本章では同じDeepSeek V4.1 Flash（1214版）を動かすもう一つの実装系であるZig＋Metal 4推論エンジン \codeinline{TensorFold}（\codeinline{SiOQ-L0-msimd}量子化＋3層DSpark MTP投機デコード）を題材に、2026年12月25日にMac Studio（Apple M3 Ultra：80コアGPU・32コアApple Neural Engine・512 GiB Unified Memory）で検証した二つの問いを扱う。
+
+一つ目はハードウェアの問いである。GPUだけで推論しているとき、同じダイの上にある32コアのApple Neural Engine（ANE）は消費エネルギー $0.0\text{ mJ}$ のまま遊んでいる。MoE層のどの演算をANEに渡せば、待ち時間とSoC全体の消費ジュールが同時に減るのか。二つ目はアルゴリズムの問いである。\codeinline{<think>...</think>} の思考区間だけ上位 $K$ 個の候補埋め込みを確率重みで混ぜる連続潜在推論（Soft Thinking~\cite{soft-thinking}）は、すでに動いている投機デコードに実時間や正答率で勝てるのか。以下では実装ブランチ \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-ane-latentloop}{\codeinline{feat/dsv41-ane-latentloop}}（コミット \codeinline{b6220b298}、上流提案 \href{https://github.com/gilby/TensorFold/pull/47}{PR \#47}）と実験記録リポジトリ \href{https://github.com/forest1040/Marlin/tree/8736492}{\codeinline{forest1040/Marlin}} に固定して数値を追う。
+
+\section{同じSoCの別演算器に何を渡すか――GPUとANEの40層並列prefill}
+\label{sec:ane-prefill}
+
+DeepSeek V4.1 Flashの本体は40層で、隠れ次元 $H=5120$、各層のMoEは384個のルーティング対象専門家から上位6個を選ぶ経路と、全トークンが必ず通る1個の共有専門家（中間幅 $W=2304$）の和で出力を作る。共有専門家はトークンごとの分岐を持たない密なSwiGLU FFN（射影 $w_1,w_3: 5120\to2304$ と $w_2: 2304\to5120$ の3枚）であるため、固定グラフをコンパイルして実行するANEの候補になりやすい。
+
+\paragraph{まず時間内訳と空間幅の下限を測る}
+コードを書き換える前に、M3 Ultra上で現行Metal実装の時間内訳とANE単体の特性を測ると、オフロード先として成立する区間と不採算になる区間がはっきり分かれる。\href{https://github.com/forest1040/Marlin/blob/8736492/ANE_RESEARCH_RESULTS_JA.md}{単体計測と時間分解の記録}
+
+\begin{enumerate}
+\item \textbf{ANEの空間幅 $s\ge 32$ 制約}：\codeinline{AppleNeuralEngine.framework} のMIL（Model Intermediate Language）では入力を4階テンソル \codeinline{[1, C, 1, s]} として渡す。コンパイラ自体は空間幅 $s=1$ や $s=16$ のプログラムも通すが、実機の \codeinline{ANEProgramProcessRequestDirect} は実行時に \codeinline{status=0x1d} で拒否し、有効な最小幅は $s=32$（1層評価中央値 $984\,\mu\mathrm{s}$）であった。実効演算性能は $s=128$（同 $842.8\text{〜}867.0\,\mu\mathrm{s}$、$10.45\text{〜}10.76\text{ TFLOPS}$）で飽和する。
+\item \textbf{1〜16行のdecodeとDSparkドラフトは不採算}：1行decodeの1層GPU時間は $717\,\mu\mathrm{s}$ であり、そのうち共有専門家のFP8射影は $w_1,w_3$ が約 $16.7\,\mu\mathrm{s}$、$w_2$ が $15.8\,\mu\mathrm{s}$ にすぎない。さらに出力加算・次層事前正規化・FP8活性化量子化が単一カーネル \codeinline{combpostPrenorm}（$10.1\,\mu\mathrm{s}$）に融合されている。3層DSparkドラフタもラウンド時間（中央値 $42.84\text{ ms}$）の $8.5\text{〜}9.3\%$ しか占めず、主射影（$15360\to5120$）単体でもMetal FP8の $346\text{〜}520\,\mu\mathrm{s}$ に対しANE FP16は $1{,}512\,\mu\mathrm{s}$ かかる。$s=32$ へのパディングと融合解除の損が上回るため、1〜16行区間はGPUに残すのが正しい。
+\item \textbf{128行以上のprefillでは非融合かつ裏に隠せる}：2,048行チャンクのprefillでは、1層 $113.75\text{ ms}$ のうちAttention＋索引が $49.24\text{ ms}$、ルーティング対象専門家が $54.94\text{ ms}$、共有専門家が $8.11\text{ ms}$（40層で約 $324\text{ ms}$）を占める。しかもprefill経路では両専門家が別バッファ \codeinline{yr}（FP32）と \codeinline{sout}（BF16）に書き出され、末尾の加算だけで合流する非融合構造になっている。2,048行（$16\times128$ スライス）のANE実行時間は入出力変換込みで $14.70\text{ ms}$ なので、GPUがルーティング対象専門家を計算している $54.94\text{ ms}$ の裏に完全に隠蔽できる。
+\end{enumerate}
+
+\paragraph{FP8重みの無誤差FP16展開とClamped-SwiGLUの値域保証}
+ANEはFP16重みで動く。\codeinline{TensorFold} のSiOQチェックポイントにおける共有専門家重みは、OCP \codeinline{E4M3}（符号1・指数4・仮数3ビット、バイアス7）と32要素ごとの2のべき乗スケール \codeinline{E8M0} で格納されている。IEEE 754のFP16は仮数10ビット・正規数指数範囲 $[-14,+15]$ を持つため、FP16の正規数範囲に収まる任意の $\text{E4M3}\times 2^{k}$ は丸め誤差ゼロで表現できる。実際、第2層の共有専門家 $3\times2304\times5120=35{,}389{,}440$ 要素を全数検査すると、非厳密な要素は $0$ 個（最大絶対誤差 $0.0$）であった。
+
+もう一つの懸念はFP16の中間値オーバーフロー（上限 $65{,}504$）である。DeepSeek V4.1 Flashの共有専門家はクリップ上限 $c=10.0$ を持つClamped-SwiGLUを採用しており、ゲート出力 $g_0$ と上方射影出力 $u_0$ から
+\[
+  g=\min(g_0,\,c),\qquad u=\operatorname{clip}(u_0,\,-c,\,c),\qquad
+  h=\operatorname{SiLU}(g)\cdot u=\frac{g}{1+e^{-g}}\,u
+\]
+を計算する。$\operatorname{SiLU}(g)$ は $g\le 10$ で最大値 $10/(1+e^{-10})\simeq 9.99955$、負側でも最小値約 $-0.2785$ をとるから、任意の入力に対して $|h|<100\ll 65{,}504$ が成り立つ。さらに既存のMetal prefill経路は共有専門家の直前で隠れ状態 \codeinline{hn2}（BF16）を一度FP8へ量子化（\codeinline{act_quant}）していたが、ANE経路では非量子化の \codeinline{hn2} をそのまま \codeinline{IOSurface} へFP16変換して渡せる。その結果、CPU \codeinline{float64} 参照出力に対する最大絶対誤差は既存FP8経路の $0.1657$ から $0.00997$ へと $16.6$ 倍小さくなり、実 \codeinline{lm_head}（語彙 $129{,}280$）を通したTop-1一致率も $126/128$（$98.4\%$）となった。
+
+\paragraph{Metal 4のキュー境界待機と3段コマンドバッファ}
+macOS 26以降のMetal 4（\codeinline{MTL4CommandQueue}）でGPUとANEを本当に同時実行させるには、イベント待機の位置に注意がいる。Metal 4ではコマンドバッファに対する \codeinline{waitFor(event, value)} が途中のエンコーダ境界ではなく、そのコマンドバッファ全体の実行開始前（キュー境界）で評価される。したがって、ルーティング対象専門家を走らせるコマンドバッファと同じバッファにANE完了待ち \codeinline{waitFor(sig_out)} を付けると、GPU側の専門家計算そのものがANE終了まで直列に待たされてしまう。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>=Stealth,
+  cb/.style={draw,rounded corners,align=center,font=\footnotesize,inner sep=4.5pt},
+  ane/.style={draw,rounded corners,fill=blue!7,align=center,font=\footnotesize,inner sep=4.5pt}]
+\node[cb] (cb1) at (0,0) {GPU CB1\\Attention＋正規化 \codeinline{hn2}\\\codeinline{IOSurface} へFP16格納};
+\node[cb] (cb2) at (5.7,0.88) {GPU CB2（待機なし）\\ルータ＋選択専門家6個\\出力 \codeinline{yr}（54.9 ms / 2048行）};
+\node[ane] (anew) at (5.7,-0.88) {32コアANEワーカ\\共有専門家 Clamped-SwiGLU\\$16\times128$行（14.7 ms / 2048行）};
+\node[cb] (cb3) at (11.4,0) {GPU CB3\\\codeinline{waitFor(sig_out)}\\加算 \codeinline{yr + ane}＋残差更新};
+\draw[->] (cb1.east) -- node[above,sloped,pos=0.48,font=\scriptsize]{即投入} (cb2.west);
+\draw[->] (cb1.east) -- node[below,sloped,pos=0.48,font=\scriptsize]{\codeinline{sig_in}} (anew.west);
+\draw[->] (cb2.east) -- (cb3.west);
+\draw[->] (anew.east) -- node[below,sloped,pos=0.52,font=\scriptsize]{\codeinline{sig_out}} (cb3.west);
+\end{tikzpicture}
+\caption{1層あたりのGPU $\parallel$ ANE 3段コマンドバッファ構成。CB2から待機を外すことで、ANEの14.7 msがGPUの54.9 msの裏に重なる。}
+\label{fig:ane-3cb}
+\end{figure}
+
+そこで実装では図\ref{fig:ane-3cb}の通り、1層のprefill（\codeinline{rows >= 128}）を3個のコマンドバッファに分割した。CB1が \codeinline{hn2} を \codeinline{IOSurface} に詰めて \codeinline{sig_in} を通知し、待機を持たないCB2が直ちにGPUで選択専門家を走らせ、並行してANEワーカが $s=128$ 単位で共有専門家を評価して \codeinline{sig_out} を返す。CB3だけが \codeinline{waitFor(sig_out)} を持って両者の出力を合流させる。さらにGPU側で共有専門家のためにだけ呼んでいたFP8活性化量子化も省ける。40層分のコンパイル済みANEモデルは2回目以降の起動ではキャッシュから $0.61\text{ s}$ で読み込まれ、プロセス物理メモリの増分は $+3.17\text{ GiB}$ であった。実行途中でANE評価が失敗した場合に備え、チャンク開始前のKV圧縮器 \codeinline{carry} を退避して自動的にMetal単独経路へ巻き戻すフォールバックも入れている。
+
+\paragraph{交互10回A/B実測とSoCエネルギー収支}
+熱やキャッシュの順序効果を消すため、Metal単独（\codeinline{B_metal}）とGPU $\parallel$ ANE並列（\codeinline{D_ane}、\codeinline{TF_DSV41_ANE_SHARED=1}）を5回ずつ交互に計10回ずつ走らせ、\codeinline{IOReport} の \codeinline{Energy Model} チャネルでM3 Ultra両ダイの消費エネルギーを計測した結果を表\ref{tab:ane-ab}に示す。
+
+\begin{table}[htbp]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{GPU単独（\codeinline{B_metal}）と40層GPU $\parallel$ ANE並列（\codeinline{D_ane}）の交互計測中央値（\codeinline{temperature=0}）}
+\label{tab:ane-ab}
+\begin{tabular}{lrrrrrrr}
+\toprule
+課題（入力 / 出力tok） & \codeinline{B} TTFT & \codeinline{D} TTFT & prefill速度（\codeinline{B}$\to$\codeinline{D}） & \codeinline{B} 総J & \codeinline{D} 総J & GPU $\Delta$J & ANE J\\\midrule
+\codeinline{code_256}（53 / 256） & 0.564 s & 0.566 s & 93.9 $\to$ 93.7 tok/s & 541.2 & 544.4 & +1.9 & 0.00\\
+\codeinline{niah_4k}（5,283 / 4） & 7.172 s & \textbf{6.685 s} & 736.6 $\to$ \textbf{790.3 tok/s} & 1,517.4 & \textbf{1,441.6} & $-77.5$ & 6.93\\
+\codeinline{niah_8k}（10,479 / 4） & 12.342 s & \textbf{11.469 s} & 849.1 $\to$ \textbf{913.7 tok/s} & 2,580.1 & \textbf{2,446.2} & $-138.8$ & 12.36\\
+\codeinline{niah_32k}（42,336 / 4） & 45.235 s & \textbf{41.972 s} & 935.9 $\to$ \textbf{1,008.7 tok/s} & 9,506.1 & \textbf{8,984.5} & $-539.7$ & 45.95\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+128トークン未満の \codeinline{code_256} は閾値ゲートにより自動でスキップされ、ANE消費 $0.00\text{ J}$ のままDSpark生成速度（約 $90\text{ tok/s}$）を維持する。一方、4K〜32Kの長文検索では出力文字列のSHA-256が全件一致したまま先頭トークン到着時間（TTFT）が $6.8\text{〜}7.2\%$ 短縮し、32Kでは $1{,}008.7\text{ tok/s}$ に達した。同時にSoC全体の消費エネルギーも $5.0\text{〜}5.5\%$ 減少している。単体連続稼働試験（$s=128$ を2,000回評価）でも2,048行あたりの共有専門家演算エネルギーはGPU FP8の約 $1{,}310\text{ mJ}$ に対してANEシリコン単体で $103.0\text{ mJ}$（約 $12.7$ 倍の演算電力効率）であり、表\ref{tab:ane-ab}の収支と物理的に整合する。
+
+\begin{notebox}
+同じモデルでもエンジンが変わると採算は変わる。第\ref{ch:forest}章や付録Aで扱った \codeinline{ds4} のMetal実装では、大バッチprefillが層単位ではなくトークン中心のインターリーブ実行（\codeinline{moe_Batch} が選択専門家と共有専門家を同一コマンド列で処理し、512トークン単位でチャンク分割）になっているため、そのままでは40層のコンパイル済みANEグラフをまたぐ同期費用が利益を相殺しやすい。本節の改善量は「層主導で大きな行チャンクを流し、共有専門家が非融合で分離されている」という \codeinline{TensorFold} 側の構造に依存する。\href{https://github.com/forest1040/Marlin/blob/8736492/DS4_ANE_PORTABILITY_ANALYSIS_JA.md}{ds4への移植性分析}
+\end{notebox}
+
+\begin{exercise}
+（1）40層の共有専門家重み（各層3行列、各 $2304\times5120$ 要素）をすべてIEEE FP16（1要素2バイト）で保持すると何MiBになるか（$1\text{ MiB}=2^{20}\text{ B}$）。（2）表\ref{tab:ane-ab}の \codeinline{niah_32k} において、ANEが $45.95\text{ J}$ を使って共有専門家を引き受けたとき、GPUの消費削減量との比は何倍か。またSoC全体の純削減量は何Jか。
+\end{exercise}
+\paragraph{解答}
+（1）1層あたり $3\times2304\times5120=35{,}389{,}440$ 要素、40層で $1{,}415{,}577{,}600$ 要素（$2{,}831{,}155{,}200$ バイト）となり、$2^{20}$ で割るとちょうど $2{,}700.0\text{ MiB}$ になる（実プロセスでは $32\times128$ 行の \codeinline{IOSurface} バッファ等を含め $+3.17\text{ GiB}$）。（2）GPU削減量との比は $539.7 / 45.95 \simeq 11.7$ 倍、SoC全体の純削減量は $9{,}506.1 - 8{,}984.5 = 521.6\text{ J}$（$-5.49\%$、残り約 $27.9\text{ J}$ の差は実行時間が $3.26\text{ s}$ 短縮した間のCPU・DRAM等の定常電力増減を含む実測差）。
+
+\section{追加学習なしの潜在空間CoTは投機デコードに勝てるか}
+\label{sec:soft-thinking}
+
+次に生成側を見る。通常のChain-of-Thought（CoT）推論は、各ステップで語彙 $V=129{,}280$ 個のロジットを計算しながら、次ステップの入力には選んだ代表トークン $a$ の埋め込み $E[a]$ だけを渡し、2位以下の候補を捨てる。Soft Thinking~\cite{soft-thinking} は追加学習なしで、\codeinline{<think>...</think>} の思考区間中に限り、通常語彙の上位 $K$ 候補 $I_K$ の確率重み $p_i=\operatorname{softmax}(z_i/T_{\mathrm{soft}})$ で埋め込みを混合し、次ステップへ渡す手法である。本研究（LatentLoop）では代表トークン $a$ との補間係数 $\alpha\in[0,1]$ を導入し、入力ベクトルを
+\[
+  z_{\mathrm{soft}}=\sum_{i\in I_K} p_i\,E[i],\qquad
+  z=(1-\alpha)\,E[a]+\alpha\,\tilde{z}_{\mathrm{soft}}
+\]
+と定義した。ここで特別・制御トークン（\codeinline{<think>}、\codeinline{</think>}、ツール呼び出し境界など計1,283個）が混合に混ざると状態遷移が壊れるため、代表 $a$ の選択は全語彙で行い、混合候補 $I_K$ だけを通常BPE語彙の連続区間 $[3, 128000)$ に制限する。また \codeinline{TensorFold} では189 GiBのEngram（第1層・第14層の4-gramハッシュ記憶）がCPU側の離散ID履歴 \codeinline{s.hist} のみを参照し、40層本体の4ストリームmHC入力だけが埋め込みカーネルから作られるため、履歴に代表ID $a$ を記録したまま埋め込みだけを $z$ に差し替えられる。完了後のプロンプトキャッシュ汚染を防ぐため、1回でも $\alpha>0$ を通ったスロットは \codeinline{<think>} 直前の離散プレフィックスのみをキャッシュ再利用対象とする。
+
+\paragraph{投機デコードがある環境での損益分岐式}
+実装前に確認すべきなのは「何\%ステップが減れば実時間でDSpark MTPに勝てるか」である。連続ベクトル $z$ を注入するステップでは、次の1ステップを回すまで混合重みが決まらないため、複数トークン先の離散ドラフト木を一括検証するDSpark MTPをそのまま使えない。思考区間のトークン数を $N_{\mathrm{think}}$、回答区間（\codeinline{</think>} 以降）を $N_{\mathrm{ans}}$、Plain実行の速度を $r'$、DSpark実行の思考・回答時間をそれぞれ $T_{\mathrm{think}}, T_{\mathrm{ans}}$、切替・再同期費用を $C$ と置く。
+
+M3 Ultra上の実測（思考4課題合算：$N_{\mathrm{think}}=1{,}092$、$N_{\mathrm{ans}}=171$）では、Plainでは $T'_{\mathrm{think}}=30.752\text{ s}$（$r'\simeq 35.51\text{ tok/s}$）、$T'_{\mathrm{ans}}=4.737\text{ s}$ だったのに対し、DSparkでは思考区間が探索の揺れで採択率が下がり $T_{\mathrm{think}}=16.906\text{ s}$（$64.59\text{ tok/s}$）、回答区間が $T_{\mathrm{ans}}=2.474\text{ s}$（コード・定型回答では $80\text{〜}88\text{ tok/s}$）であった。全区間をPlain＋Softで回す場合、総時間 $T_{\mathrm{think}}+T_{\mathrm{ans}}$ を下回るための思考ステップ削減率は
+\[
+  1-\frac{N'_{\mathrm{think}}}{N_{\mathrm{think}}}
+  > 1-\frac{T_{\mathrm{think}}+T_{\mathrm{ans}}-T'_{\mathrm{ans}}}{T'_{\mathrm{think}}}
+  = 1-\frac{16.906+2.474-4.737}{30.752}\simeq 52.4\%
+\]
+と半分以上の圧縮を要求される（回答が長い日本語論理課題単体では $63.7\%$）。一方、\codeinline{</think>} が出た瞬間に直近タップ履歴のリングバッファからDSparkを再同期（実測 $C<25\text{ ms}$）して回答区間をDSpark速度に戻す「区間切替」ならば、回答時間が両辺で相殺され、必要削減率は $C=0$ で $1-16.906/30.752\simeq 45.0\%$（1課題あたり $0.1\text{ s}$ の切替余裕と $3\%$ のカーネル負荷を見込んでも $47.9\%$）まで下がる。さらにロジット1位・2位差が小さい分岐点だけ1ステップSoft混合を入れる「動的切替」なら、思考区間内も $55\text{〜}59\text{ tok/s}$ を維持できるため必要削減率は $12\text{〜}18\%$ 台になる。
+
+\paragraph{なぜ凸結合でノルムが縮み、Marlin系 \codeinline{RMS=pre} が効くのか}
+実際にPlainモードで6課題の開発分割を走らせると、補正なしの単純混合（\codeinline{RMS=none}、$\tilde{z}_{\mathrm{soft}}=z_{\mathrm{soft}}$）では思わぬ逆転が起きた。離散基準（\codeinline{E0}）の合計思考長 $1{,}473$ トークンに対し、$K=8,\alpha=0.50$ の補正なし混合（\codeinline{E3}）では $1{,}513$ トークン（$+2.7\%$）へと逆に伸びたのである。
+
+理由はベクトルの幾何から直ちに分かる。高次元空間で互いにほぼ直交し、同じ二乗平均平方根ノルム $\operatorname{RMS}(E[i])=r$ を持つ $K$ 個の埋め込みを確率重み $p_i$（$\sum_i p_i=1$）で凸結合すると、
+\[
+  \operatorname{RMS}\!\left(\sum_{i=1}^{K} p_i E[i]\right)
+  = r\sqrt{\sum_{i=1}^{K} p_i^2} < r
+\]
+となり、一様分布 $p_i=1/K$ では $r/\sqrt{K}$（$K=8$ なら約 $0.354\,r$）まで縮む。第0層のmHC混合と正規化に入る入力スケールが学習時の単一トークン分布から外れるため、推論が収束しにくくなる。そこでロード時に通常語彙 $[3,128000)$ 全体の平均埋め込みRMS $\bar{r}$ を \codeinline{float64} で1回前計算し、混合前に $\tilde{z}_{\mathrm{soft}} = (\bar{r}/\operatorname{RMS}(z_{\mathrm{soft}}))\,z_{\mathrm{soft}}$ とスケールを戻すMarlin系の事前正規化（\codeinline{RMS=pre}、条件 \codeinline{F1}：$K=8,\alpha=0.50,T_{\mathrm{soft}}=1.0$）を導入すると、6問すべて正答のまま合計思考長が $1{,}396$ トークン（$-5.2\%$、数論課題単体で $-30.7\%$）へ短縮した。早期終了規則（\codeinline{CLOSE_GAP=2.5}）との $2\times2$ 分離でも、離散＋早期終了が $-0.4\%$（$1{,}467$）にとどまるのに対し、\codeinline{F1}＋早期終了は $-8.3\%$（$1{,}351$）まで縮み、単なる打ち切りではなく潜在混合が収束時の確信度を押し上げていることが確認できた。単一ThreadgroupのMetal融合カーネル化により、1ステップあたりの速度負荷は $1\%$ 未満である。
+
+\paragraph{24問本評価での採否判定とハード×ソフト $2\times2$ 直交検証}
+開発分割で凍結した \codeinline{F1} 設定をDSparkと組み合わせ、5分野・全24問（コンテスト数学6、多段論理5、CRUXEval難問Pythonトレース5、FTQC距離 $2\to3$ を含む1-shot実コード修正4、16K〜32K長文多段ポインタ追跡4）の計72実行で対比較した結果を表\ref{tab:latentloop-24}にまとめる。\href{https://github.com/forest1040/Marlin/blob/8736492/LATENTLOOP_EVAL_RESULTS_JA.md}{Phase 4本評価と統計検定}
+
+\begin{table}[htbp]
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\caption{5分野24問ベンチマークにおける離散DSparkとLatentLoop（$K=8,\alpha=0.50,\text{\codeinline{RMS=pre}}$）の対比較}
+\label{tab:latentloop-24}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xrrrr}
+\toprule
+条件 & 正答数（率） & 対\codeinline{D}（95\% CI） & 完走16問 $N_{\mathrm{think}}$ & 総時間（正答あたり）\\\midrule
+\codeinline{D}：純DSpark離散（既定） & 16/24（66.7\%） & 基準 & 13,368 tok & \textbf{844.9 s（52.8 s）}\\
+\codeinline{G1}：区間切替 Soft＋\codeinline{RMS=pre} & \textbf{17/24（70.8\%）} & \textbf{1勝0敗}（$[0, +12.5\%]$） & \textbf{13,015}（$-2.6\%$） & 1,281.9 s（75.4 s）\\
+\codeinline{G3}：動的切替（\codeinline{margin<=2.5}） & 16/24（66.7\%） & 1勝1敗 & — & 984.2 s（61.5 s）\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+区間切替 \codeinline{G1} は組合せ2値行列問題（\codeinline{math_grid_odd2x2}）で離散 \codeinline{D} が3,072トークン上限まで探索を終えられなかった不変量導出を完走して1勝0敗（$+4.17\%$、16K〜32K長文4問も全条件 $4/4$ 正答で疎Attentionへの悪影響なし）となり、完走16問の思考長も多段論理で $-6.5\%$、コードトレースで $-8.7\%$ 短縮した。一方で全体の思考削減率（$-2.64\%$）は先ほど導出した区間切替の損益分岐（$45.0\%$）には届かず、正答1件あたりの壁時計秒数では純DSpark（$52.8\text{ s}$ vs $75.4\text{ s}$）が明確に速い（動的切替 \codeinline{G3} は個別課題 \codeinline{lru_mut_key} で $23.0\text{ s}\to18.4\text{ s}$ と逆転したものの全体では1勝1敗）。したがって運用上の結論は「既定値は純DSpark（\codeinline{TF_DSV41_SOFT_THINK=0}）を維持し、出力トークン予算が厳しい数学・多段論理課題向けのオプトイン機能として \codeinline{G1} を保持する」となる。
+
+最後に、前節のANE prefill並列化と本節のSoft Thinkingを統合バイナリ上で $2\times2$ 直交配置で動かした結果を表\ref{tab:ane-soft-2x2}に示す（課題は20,697入力トークンの4段改訂追跡 \codeinline{longctx_16k_4hop_amend}、全4条件とも正解 \codeinline{952} で一致）。
+
+\begin{table}[htbp]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{統合ブランチにおける \codeinline{ANE_SHARED} $\times$ \codeinline{SOFT_THINK} の $2\times2$ 直交実測（入力20,697 tok）}
+\label{tab:ane-soft-2x2}
+\begin{tabular}{llrrrrr}
+\toprule
+ANE prefill & \codeinline{<think>} 推論方式 & TTFT（prefill速度） & $N_{\mathrm{think}}$ & 総経過時間 & SoC総J & ANE J\\\midrule
+OFF（GPU単独） & OFF（純DSpark） & 23.60 s（877.1 tok/s） & 236 & 27.13 s & 5,269.9 & 0.00\\
+\textbf{ON（40層並列）} & \textbf{OFF（純DSpark）} & \textbf{22.00 s（940.7 tok/s）} & 245 & \textbf{25.82 s} & \textbf{5,076.6} & 24.47\\
+OFF（GPU単独） & ON（\codeinline{G1}: \codeinline{RMS=pre}） & 23.59 s（877.3 tok/s） & 248 & 30.88 s & 5,679.4 & 0.00\\
+ON（40層並列） & ON（\codeinline{G1}: \codeinline{RMS=pre}） & \textbf{21.98 s（941.6 tok/s）} & 293 & 29.76 s & 5,510.3 & 24.46\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+入力を読むprefill段階ではSoft Thinkingの有無によらずANE並列化が正確に約 $1.6\text{ s}$（$-6.8\%$）と約 $170\text{〜}193\text{ J}$ を削り、思考を生成するdecode段階ではANEの有無によらずDSparkまたはSoft Thinkingの特性がそのまま現れる。長文prefillの微小なFP16数値差で生成20トークン目以降の思考軌跡がわずかに分岐しうる（表の $N_{\mathrm{think}}$ が $236\to245$ へ9トークン動いた例）ことも、$2\times2$ 表に並べれば「ハードウェアによるTTFT短縮」と「分岐後の生成長変動」を混同せずに読み取れる。
+
+\begin{exercise}
+（1）互いに直交し、それぞれ $\operatorname{RMS}(e_i)=1$ を満たす4個の埋め込みを確率重み $p=(0.4,0.3,0.2,0.1)$ で凸結合したとき、補正なし合成ベクトルのRMSはいくらになるか。（2）思考区間のPlain時間が $30.752\text{ s}$、DSpark時間が $16.906\text{ s}$ で、回答区間は両方ともDSpark（$2.474\text{ s}$）を使うとする。切替費用 $C=0$ のとき、実時間で逆転するのに必要な思考ステップ削減率を求めよ。
+\end{exercise}
+\paragraph{解答}
+（1）$\sqrt{0.4^2+0.3^2+0.2^2+0.1^2}=\sqrt{0.30}\simeq 0.5477$（元の単一トークンRMSから約 $45.2\%$ 縮小する。Marlin系 \codeinline{RMS=pre} は混合前にこの比率の逆数を掛けて $1.0$ に戻す）。（2）回答区間の $2.474\text{ s}$ は両辺で打ち消し合うので、$1 - 16.906/30.752 \simeq 0.4502$ すなわち約 $45.0\%$ 以上の思考ステップ削減が必要になる。
+
+本章のFP16重み容量・\codeinline{E4M3}$\times$\codeinline{E8M0} 無誤差変換・Clamped-SwiGLU上限・凸結合ノルム縮小・DSpark損益分岐率は、リポジトリのルートから \codeinline{uv run book/examples/ane_and_soft_thinking.py} で一括検算できる。
+\lstinputlisting[language=Python,columns=fullflexible,keepspaces=true,caption={ANE FP16展開・Marlin RMS整合・DSpark損益分岐の検算}]{examples/ane_and_soft_thinking.py}

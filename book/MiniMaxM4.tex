@@ -5,7 +5,7 @@
 \setcounter{tocdepth}{1}
 \title{MiniMax-M4 技術解説書\\[0.6em]\large MoEから読み解く長文推論・強化学習・推論システム}
 \author{技術報告書を読むための日本語ガイド}
-\date{2026年12月4日}
+\date{2026年12月25日}
 \begin{document}
 \frontmatter
 \maketitle
@@ -23,6 +23,7 @@
 専門家はどの比率で足されるか & 第\ref{ch:moe}章で選択と混合を分解 & 第\ref{ch:basic}章で共有出力まで照合\\
 同じ層を反復する実装はどう動くか & 第\ref{ch:loop}章で重み共有を整理 & 第\ref{ch:forest}章と\codeinline{loop_and_mask.py}で確認\\
 生成が速いと仕事も早く終わるか & 第\ref{ch:serving}章で待ち時間を分解 & 第\ref{ch:case}章で完了時間と成功を測る\\
+別演算器への分業と潜在CoTはいつ得か & 第\ref{ch:ane-soft}章で並列条件と損益分岐を導出 & \codeinline{ane_and_soft_thinking.py}で検算\\
 \bottomrule
 \end{tabularx}
 \tableofcontents
@@ -43,6 +44,7 @@
 \input{chapters/10_case}
 \input{chapters/05_eval}
 \input{chapters/11_forest_ds4}
+\input{chapters/12_ane_soft_thinking}
 \bookmarksetup{startatroot}
 \appendix
 \input{chapters/91_ds4}
