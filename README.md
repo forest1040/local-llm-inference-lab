@@ -9,7 +9,7 @@ Transformerと次トークン予測に触れた読者向けに、MoEの復習か
 - **理論**　小さな行列でCausal Self-Attentionを計算し、MoEが選んだ専門家の出力を混合します。
 - **アーキテクチャ**　MSA2の索引と主枝、領域別強化学習と蒸留を追い、比較対象として再帰的深さを学びます。
 - **基本実装**　理論編の例をNumPyで確かめ、長文生成のKV cacheとNVMeの読み出しを扱います。
-- **応用**　エージェントの完了時間と成功率を測る方法、評価表の読み方、forest1040/ds4のMetal実装、TensorFoldでのGPU・Apple Neural Engine並列prefill（省電力収支を含む）と潜在空間CoT（Soft Thinking＋Marlin RMS整合・投機的Soft Thinking設計）を取り上げます。
+- **応用**　エージェントの完了時間と成功率を測る方法、評価表の読み方、forest1040/ds4のMetal実装、TensorFoldでのGPU・Apple Neural Engine並列prefill（省電力収支を含む）と潜在空間CoT（Soft Thinking＋Marlin RMS整合・投機的Soft Thinking Draft-Soft Batch Verifyの実装と24問実測）を取り上げます。
 
 ## 手計算をコードで確かめる
 

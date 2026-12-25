@@ -162,13 +162,13 @@ ON（40層並列） & ON（\codeinline{G1}: \codeinline{RMS=pre}） & \textbf{21
 \paragraph{解答}
 （1）$\sqrt{0.4^2+0.3^2+0.2^2+0.1^2}=\sqrt{0.30}\simeq 0.5477$（元の単一トークンRMSから約 $45.2\%$ 縮小する。Marlin系 \codeinline{RMS=pre} は混合前にこの比率の逆数を掛けて $1.0$ に戻す）。（2）回答区間の $2.474\text{ s}$ は両辺で打ち消し合うので、$1 - 16.906/30.752 \simeq 0.4502$ すなわち約 $45.0\%$ 以上の思考ステップ削減が必要になる。
 
-\section{投機デコードと連続潜在CoTの両立――投機的Soft Thinkingの設計}
+\section{投機デコードと連続潜在CoTの両立――Draft-Soft Batch Verifyの実装と実測}
 \label{sec:speculative-soft}
 
-前節で区間切替 \codeinline{G1} が正答率（$16/24\to17/24$、1勝0敗）と思考トークン数（完走16問で $-2.64\%$）を改善しながら壁時計秒数で純DSparkに負けた原因は明快である。\codeinline{G1} は \codeinline{<think>} 区間中、287 GiBの40層本体を1トークンずつ読み直して $36.4\text{ tok/s}$ に落ちるため、$45.0\%$ のステップ削減という高い壁を課されていた。では、\codeinline{<think>} 区間の中でも投機デコードの複数行一括検証を走らせる「投機的Soft Thinking」は構成できないのだろうか。
+前節で区間切替 \codeinline{G1} が正答率（$16/24\to17/24$、1勝0敗）と思考トークン数（完走16問で $-2.64\%$）を改善しながら壁時計秒数で純DSparkに負けた原因は明快である。\codeinline{G1} は \codeinline{<think>} 区間中、287 GiBの40層本体を1トークンずつ読み直して $36.4\text{ tok/s}$ に落ちるため、$45.0\%$ のステップ削減という高い壁を課されていた。そこで本節では、\codeinline{<think>} 区間の中でも投機デコードの複数行一括検証を走らせる「投機的Soft Thinking（Draft-Soft Batch Verify）」を構成し、同一24問で実測検証する。
 
 \paragraph{なぜ通常の無損失投機デコードでは止まるのか}
-離散トークン列 $(a_1,a_2,a_3)$ であれば、ドラフタが提案した時点で入力埋め込み $[E[a_0],E[a_1],E[a_2],E[a_3]]$ がすべて確定するため、40層本体に4行まとめて1パス通すだけで4位置分の検証が終わる。これに対し、「40層本体が出した確率分布 $p^{(t)}$ で作った混合ベクトル $z_t$ だけを正準入力と認める」という規則を課すと、位置 $t$ の40層出力を見るまで位置 $t+1$ の入力ベクトル $z_t$ が定まらず、図\ref{fig:spec-soft}上段のように1行逐次実行へ退化する。
+離散トークン列 $(a_1,\dots,a_B)$ であれば、ドラフタが提案した時点で入力埋め込み $[E[a_0],E[a_1],\dots,E[a_B]]$ が確定するため、40層本体に $B+1$ 行まとめて1パス通すだけで検証が終わる。これに対し、「40層本体が出した確率分布 $p^{(t)}$ で作った混合ベクトル $z_t$ だけを正準入力と認める」という規則を課すと、位置 $t$ の40層出力を見るまで次位置の入力ベクトル $z_t$ が定まらず、図\ref{fig:spec-soft}上段のように1行逐次実行へ退化する。
 
 \begin{figure}[htbp]
 \centering
@@ -182,55 +182,55 @@ ON（40層並列） & ON（\codeinline{G1}: \codeinline{RMS=pre}） & \textbf{21
 \node[st] (p2) at (11.6,0.75) {分布 $p^{(2)}$ から\\混合 $z_2$ を確定};
 \draw[->] (s1)--(p1); \draw[->] (p1)--(s2); \draw[->] (s2)--(p2);
 
-\node[font=\footnotesize\bfseries,anchor=west] at (-1.2,-0.15) {（b）投機的Soft Thinking：Draft-Soft Batch Verify（設計案：4行一括検証）};
-\node[sp] (dr) at (0.7,-1.22) {3層DSparkドラフタ\\$\hat{p}^{(1..3)}$＋\codeinline{RMS=pre} で\\$\hat{z}_1,\hat{z}_2,\hat{z}_3$ を先読み};
-\node[sp] (vf) at (6.0,-1.22) {40層本体（4行一括Verify）\\$[z_0,\hat{z}_1,\hat{z}_2,\hat{z}_3]$ を1パス評価\\各行のKVと真の $z_j$ を同時生成};
-\node[sp] (ac) at (11.3,-1.22) {緩和ベクトル採択ゲート\\$a_j=\hat{a}_j$ かつ $\cos(z_j,\hat{z}_j)\ge\tau$\\不一致 $j^*$ 以降のみKV巻戻し};
+\node[font=\footnotesize\bfseries,anchor=west] at (-1.2,-0.15) {（b）投機的Soft Thinking：Draft-Soft Batch Verify（実測 \codeinline{S*}：$59.9\text{ tok/s}$、$\bar{m}=3.16$）};
+\node[sp] (dr) at (0.7,-1.22) {3層DSpark＋Markov\\先頭 $z_0$ 注入・Top-128から\\$\hat{z}_1,\dots,\hat{z}_B$ を一括構築};
+\node[sp] (vf) at (6.0,-1.22) {40層本体（複数行一括Verify）\\$[z_0,\hat{z}_1,\dots,\hat{z}_B]$ を1パス評価\\各行のKVと真の $z_j$ を同時生成};
+\node[sp] (ac) at (11.3,-1.22) {純ソフト成分ゲート＆KV巻戻し\\$a_j=\hat{a}_j$ かつ $\cos(\tilde{z}_j,\hat{\tilde{z}}_j)\ge\tau$\\不一致 $j^*$ 以降のみ \codeinline{rewindCarry}};
 \draw[->] (dr)--(vf); \draw[->] (vf)--(ac);
 \end{tikzpicture}
 \caption{逐次Soft Thinkingと投機的Soft Thinking（Draft-Soft Batch Verify）の比較。}
 \label{fig:spec-soft}
 \end{figure}
 
-\paragraph{ドラフタ混合ベクトルを正準候補にするDraft-Soft Batch Verify}
-しかしSoft Thinking自体が追加学習なしの推論時連続補間であり、さらに \codeinline{TensorFold} の3層DSparkドラフタは本体第37〜39層の特徴タップと本体の \codeinline{lm_head}（語彙 $129{,}280$）を共有している。そこで図\ref{fig:spec-soft}下段の通り、ドラフタが出す上位 $K$ 分布 $\hat{p}^{(j)}$ と代表ID $\hat{a}_j$ からMarlin \codeinline{RMS=pre} 付き連続ベクトル列 $(\hat{z}_1,\hat{z}_2,\hat{z}_3)$ を先に自己回帰生成し、40層本体に4行連続ベクトル $[z_0,\hat{z}_1,\hat{z}_2,\hat{z}_3]$ を1パスで一括投入する設計（Draft-Soft Batch Verify）が組める。
+\paragraph{純ソフト成分コサインゲートと無ドリフトKV巻き戻し}
+しかし \codeinline{TensorFold} の3層DSparkドラフタは本体第37〜39層の特徴タップと本体の \codeinline{lm_head} に加え、rank-256のMarkov 2-gram遷移バイアスを備えている。そこで図\ref{fig:spec-soft}下段の通り、①DSpark並列ブロック \codeinline{[anchor, noise x 4]} の先頭行にも直前の保留混合ベクトル $z_0$ を \codeinline{tf_dsv41_soft_embed} で注入し（\codeinline{ANCHOR=1}）、②GPU抽出した上位128候補にMarkov遷移補正を加えたロジットから通常語彙 $[3,128000)$ の上位 $K=8$ 分布 $\hat{p}^{(j)}$ とMarlin \codeinline{RMS=pre} 正規化済みソフト成分 $\hat{\tilde{z}}_{\mathrm{soft},j}$ を組んでドラフト混合ベクトル $\hat{z}_j=(1-\alpha)E[\hat{a}_j]+\alpha\hat{\tilde{z}}_{\mathrm{soft},j}$ を作り、③40層本体へ $[z_0,\hat{z}_1,\dots,\hat{z}_B]$ を1パスで一括投入する（\codeinline{TF_DSV41_SOFT_MODE=speculative}）。
 
-先頭から順に位置 $j=1,2,3$ を検査し、40層本体の検証出力から得た代表ID $a_j$ と連続ベクトル $z_j$ が
+ここで採択基準の設計に一つ重要な罠がある。代表トークンが一致（$a_j=\hat{a}_j$）した行では、混合後の全ベクトル $z_j$ と $\hat{z}_j$ が同じアンカー項 $(1-\alpha)E[a_j]=0.5\,E[a_j]$ を共有するため、2位以下のソフト成分同士が完全に直交していても $\cos(z_j,\hat{z}_j)\ge 0.5$ に底上げされてしまう。そこで採択ゲートにはアンカー項を除いた\textbf{純ソフト成分同士のコサイン類似度}を課す。
 \[
   a_j = \hat{a}_j \qquad\text{かつ}\qquad
-  \cos(z_j,\,\hat{z}_j)=\frac{\langle z_j,\hat{z}_j\rangle}{\|z_j\|_2\,\|\hat{z}_j\|_2}\ge \tau
+  \mathrm{soft\_cos}_j
+  = \frac{\langle \tilde{z}_{\mathrm{soft},j},\,\hat{\tilde{z}}_{\mathrm{soft},j}\rangle}
+         {\|\tilde{z}_{\mathrm{soft},j}\|_2\,\|\hat{\tilde{z}}_{\mathrm{soft},j}\|_2}
+  \ge \tau_{\mathrm{soft}}.
 \]
-（例えば $\tau=0.98$）を満たす限り、その行の入力 $\hat{z}_j$ と40層本体が今まさに $\hat{z}_j$ を読んで書き込んだKVキャッシュをそのまま正準状態として採択する。最初の不成立位置 $j^*$ で打ち切り、$j^*$ 以降の未採用KVと圧縮器 \codeinline{carry} を既存の \codeinline{kv.rewindCarry} で巻き戻して、次ラウンドの先頭には40層本体の真の $z_{j^*}$ を置く。採択された行のKVは40層本体自身がその連続ベクトル列に対して計算した値そのものなので、後続ステップのAttentionに近似誤差が蓄積しない（Engram履歴も $a_j=\hat{a}_j$ により離散IDが一致する）。
+先頭から順に検査して最初の不成立位置 $j^*$ で \codeinline{Verified.stops} を立て、$j^*$ 以降のKV・SWA・圧縮器 \codeinline{carry} を \codeinline{kv.rewindCarry} で巻き戻し、次ラウンド先頭には40層本体がいま計算した真の $z_{j^*}$ を据える。採択された行 $0\dots j^*-1$ のKVとタップは40層本体自身が $[z_0,\hat{z}_1,\dots,\hat{z}_{j^*-1}]$ に対して計算した値そのものなので、自己整合性が $100\%$ 保たれる。実際に $\alpha=0$ では純DSparkと全ケースSHA-256が0バイト差で一致し、逆に $\tau_{\mathrm{soft}}=1.01$ で全ドラフト行を毎回強制棄却・巻き戻しさせると、開発6課題（計 $1{,}396$ 思考トークン）すべてで1行逐次の \codeinline{G1} と出力SHA-256が1ビットの狂いもなく一致した。さらにその厳密軌跡上でトークン一致（$87.5\%$）した行の $\mathrm{soft\_cos}$ を測ると、中央値 $\mathrm{p50}=1.0000$、25\%点 $\mathrm{p25}=0.9979$、10\%点 $\mathrm{p10}=0.9656$ と極めて高い一致を示した。
 
-\paragraph{3方式の位置づけと平均採択数 $\bar{m}$ による損益分岐}
-既に実測した \codeinline{G1}・\codeinline{G3} と、このDraft-Soft Batch Verify設計案の比較を表\ref{tab:spec-soft-modes}に整理する。第\ref{sec:ane-prefill}節の時間分解で実測した通り、4行一括Verify＋DSparkドラフト連結の1ラウンド所要時間は中央値 $T_{\mathrm{round}}=42.837\text{ ms}$（$0.042837\text{ s}$）である。1ラウンド（最大4トークン）あたりの平均採択トークン数を $\bar{m}\in[1,4]$ とすると、思考区間の実効速度は $r_{\mathrm{spec}}(\bar{m})=\bar{m}/T_{\mathrm{round}}$ となり、区間切替（$C=0$）で純DSpark（$r_{\mathrm{think}}=64.59\text{ tok/s}$）と実時間で並ぶために必要な思考ステップ削減率 $\rho_{\min}(\bar{m})$ は次式で決まる。
-\[
-  \rho_{\min}(\bar{m})
-  = \max\!\left(0,\;1-\frac{r_{\mathrm{spec}}(\bar{m})}{r_{\mathrm{think}}}\right)
-  = \max\!\left(0,\;1-\frac{\bar{m}}{T_{\mathrm{round}}\,r_{\mathrm{think}}}\right).
-\]
+\paragraph{損益分岐の突破と全24問パレート比較}
+4行一括Verify＋ドラフトの1ラウンド時間 $T_{\mathrm{round}}=0.042837\text{ s}$ に対し、1ラウンド平均確定トークン数を $\bar{m}$ とすると、思考実効速度 $r_{\mathrm{spec}}(\bar{m})=\bar{m}/T_{\mathrm{round}}$ が純DSpark（$r_{\mathrm{think}}=64.59\text{ tok/s}$）と並ぶための必要ステップ削減率は $\rho_{\min}(\bar{m})=\max(0,\,1-\bar{m}/(T_{\mathrm{round}}r_{\mathrm{think}}))$ で与えられる。開発6課題スイープで最速かつ全問正答だった凍結構成 \codeinline{S*}（$\tau_{\mathrm{soft}}=0.80,\;\text{ANCHOR}=1$）および厳格閾値比較点 \codeinline{S\_098}（$\tau_{\mathrm{soft}}=0.98$）を、同一の5分野24難問＋\codeinline{IOReport} SoC電力計測で評価した結果を表\ref{tab:spec-soft-modes}に示す。
 
 \begin{table}[htbp]
-\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
-\caption{\codeinline{<think>} 区間におけるSoft ThinkingとDSpark MTPの結合3方式（実測結果と設計目標の区別）}
+\centering\footnotesize\setlength{\tabcolsep}{3.2pt}
+\caption{全24難問における離散DSparkとSoft Thinking 4構成の実測パレート比較}
 \label{tab:spec-soft-modes}
-\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}Xrrl}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}Xrrrr}
 \toprule
-結合方式 & \codeinline{<think>} 内の動作 & \codeinline{<think>} 速度 & 必要削減率 & 検証状態\\\midrule
-① 区間切替 \codeinline{G1} & 全ステップ1行Soft；\codeinline{</think>} 後DSpark復帰 & 36.4 tok/s & 45.0\% & 実装・24問実測済（17/24）\\
-② 動的切替 \codeinline{G3} & 分岐点（\codeinline{margin<=2.5}）のみ1行Soft、他はDSpark & 50.8〜58.6 tok/s & 約12〜18\% & 実装・24問実測済（16/24）\\
-③ Draft-Soft Batch Verify（$\bar{m}=2.50 / 2.70$） & ドラフタが \codeinline{RMS=pre} で $\hat{z}_{1..3}$ 先読み、40層で4行一括検証・緩和採択 & 58.4 / 63.0 tok/s & 9.6\% / \textbf{2.4\%} & \textbf{未実装（設計案）}\\
+条件 & \codeinline{<think>} 内の動作 & $\bar{m}$ & \codeinline{<think>}速度 & 24問正答 & 総時間（秒/正答）\\\midrule
+\codeinline{D} 純離散DSpark & 離散ドラフト一括Verify（\codeinline{SOFT=0}） & 約3.3 & \textbf{61.4 tok/s} & 16/24 & 844.9 s（52.8 s）\\
+\codeinline{G1} 区間厳密Soft & 毎ステップ40層1行Soft & 1.00 & 36.4 tok/s & \textbf{17/24} & 1281.9 s（75.4 s）\\
+\codeinline{G3} 動的切替Soft & \codeinline{margin<=2.5} のみ1行Soft & --- & 50.8 tok/s & 16/24 & 984.2 s（61.5 s）\\
+\codeinline{S\_098} 投機的Soft & Draft-Soft一括Verify（$\tau=0.98$） & 2.55 & 50.7 tok/s & 16/24 & 962.8 s（60.2 s）\\
+\textbf{\codeinline{S*} 投機的Soft} & \textbf{Draft-Soft一括Verify（$\tau=0.80$）} & \textbf{3.16} & \textbf{59.9 tok/s} & \textbf{16/24} & \textbf{843.0 s（52.7 s）}\\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-$\bar{m}=2.50$ トークン/ラウンドを達成できれば必要削減率は $9.6\%$ まで下がり、$\bar{m}=2.70$（$63.0\text{ tok/s}$、純DSpark時の平均採択数 $0.042837\times64.59\simeq 2.77$ の $97.6\%$）に届けば必要削減率は $2.4\%$ となって、\codeinline{G1} が既に完走課題で達成している実測削減率（$2.64\%$）と交差する。なお、現行DSparkの自己回帰ステップ入力は離散埋め込み $E[\hat{a}_j]$ であるため、実機で高い $\bar{m}$ を得るにはドラフタ側の入力層にも \codeinline{tf_dsv41_soft_embed} を通してTargetと入力分布を揃え、閾値 $\tau$ に対する採択率と24問正答率のトレードオフを別個に実測する必要がある。表\ref{tab:spec-soft-modes}の③は既存のラウンド時間実測値から導いた設計目標であり、実測済みの①・②とは区別して読む。
+実測から3つの明確な結論が得られる。第一に、\codeinline{S*}（$\tau_{\mathrm{soft}}=0.80$）は全24問（計 $13{,}190$ ウィンドウ）で平均確定長 $\bar{m}=3.159$（\codeinline{<think>} 速度 $59.89\text{ tok/s}$、長文多段では最大 $\bar{m}=4.27,\;72.7\text{ tok/s}$）を達成し、\codeinline{G1} の壁時計ペナルティ（$+51.7\%$）を完全に解消して純離散DSparkと同等以上の実時間（$842.96\text{ s}$、$52.69\text{ s/正答}$、対 \codeinline{G1} 秒/正答差95\% CI $[-40.67,-10.47]\text{ s}$、総SoC電力量 $136.37\text{ kJ}$ vs \codeinline{S\_098} の $152.15\text{ kJ}$）に到達した。第二に、\codeinline{S*} は動的切替 \codeinline{G3} と24問すべての正誤が完全一致（離散 \codeinline{D} が落とした数学 \codeinline{math\_grid\_odd2x2} を正答して数学 $4/6$、コードトレース5問は思考長 $3{,}497\text{ tok}$・$60.5\text{ s}$ で \codeinline{D} 比 $-24.6\%$ トークン削減・$-22.7\%$ 時間短縮）した上で総時間を $-14.4\%$ 有意に短縮（95\% CI $[-16.55,-4.53]\text{ s}$）しており、\codeinline{G3} の完全上位互換となった。第三に、閾値を $\tau_{\mathrm{soft}}=0.98$ まで厳格化しても正答集合は $16/24$ で変わらず、\codeinline{G1}（$17/24$）だけが通した \codeinline{logic\_dag\_critpath}（\codeinline{G1} で $2{,}313\text{ tok}$ vs 上限 $3{,}072\text{ tok}$）は $1\%$ 未満の連続ベクトル摂動でも2,000ステップ超の探索枝が伸びる境界課題であった。したがって運用上は、既定を \codeinline{ANE\_SHARED=1}＋純離散DSpark \codeinline{D}、速度犠牲ゼロで数学・コードトレースの潜在圧縮を得る高速モードを \codeinline{SOFT\_MODE=speculative}（\codeinline{S*}）、時間より到達精度を最優先する厳密モードを \codeinline{SOFT\_MODE=segment}（\codeinline{G1}）と使い分けるのが最適となる。
 
 \begin{exercise}
-4行一括Verify＋ドラフトの1ラウンド時間を $T_{\mathrm{round}}=0.042837\text{ s}$、純DSparkの思考速度を $r_{\mathrm{think}}=64.59\text{ tok/s}$ とする。Draft-Soft Batch Verifyの平均採択数が $\bar{m}=2.50$ および $\bar{m}=2.70$ のとき、実効速度 $r_{\mathrm{spec}}(\bar{m})$ と損益分岐に必要な思考ステップ削減率 $\rho_{\min}(\bar{m})$ をそれぞれ求めよ。
+（1）代表トークン埋め込み $e_a$ と2つのソフト成分 $\tilde{u},\tilde{v}$ が互いに直交し、$\|e_a\|_2=\|\tilde{u}\|_2=\|\tilde{v}\|_2=1$、混合比 $\alpha=0.5$ とする。$z=(1-\alpha)e_a+\alpha\tilde{u}$ と $\hat{z}=(1-\alpha)e_a+\alpha\tilde{v}$ の純ソフト成分コサイン $\cos(\tilde{u},\tilde{v})$ と混合後コサイン $\cos(z,\hat{z})$ をそれぞれ求めよ。（2）$T_{\mathrm{round}}=0.042837\text{ s}$、$r_{\mathrm{think}}=64.59\text{ tok/s}$ のとき、$\bar{m}=2.50$ および $\bar{m}=2.70$ での $r_{\mathrm{spec}}(\bar{m})$ と損益分岐削減率 $\rho_{\min}(\bar{m})$ を求めよ。
 \end{exercise}
 \paragraph{解答}
-$\bar{m}=2.50$ のとき $r_{\mathrm{spec}}=2.50/0.042837\simeq 58.36\text{ tok/s}$、必要削減率は $1-58.36/64.59\simeq 9.6\%$。$\bar{m}=2.70$ のとき $r_{\mathrm{spec}}=2.70/0.042837\simeq 63.03\text{ tok/s}$、必要削減率は $1-63.03/64.59\simeq 2.4\%$ となり、\codeinline{G1} の完走16問での実測削減率 $2.64\%$ を下回る。
+（1）直交より $\cos(\tilde{u},\tilde{v})=0$ だが、$\langle z,\hat{z}\rangle=0.5^2\|e_a\|_2^2=0.25$、$\|z\|_2=\|\hat{z}\|_2=\sqrt{0.5^2+0.5^2}=\sqrt{0.5}$ なので $\cos(z,\hat{z})=0.25/0.5=0.50$ へと人為的に底上げされる（これが純ソフト成分でゲートする理由である）。（2）$\bar{m}=2.50$ で $58.36\text{ tok/s}$・$\rho_{\min}\simeq 9.6\%$、$\bar{m}=2.70$ で $63.03\text{ tok/s}$・$\rho_{\min}\simeq 2.4\%$（実測 \codeinline{S*} は24問平均 $\bar{m}=3.16$・$59.9\text{ tok/s}$ で壁時計ペナルティを解消した）。
 
-本章のFP16重み容量・\codeinline{E4M3}$\times$\codeinline{E8M0} 無誤差変換・Clamped-SwiGLU上限・凸結合ノルム縮小・DSpark損益分岐率（投機的Soft Thinkingの目標採択数を含む）は、リポジトリのルートから \codeinline{uv run book/examples/ane_and_soft_thinking.py} で一括検算できる。
-\lstinputlisting[language=Python,columns=fullflexible,keepspaces=true,caption={ANE FP16展開・Marlin RMS整合・DSpark損益分岐の検算}]{examples/ane_and_soft_thinking.py}
+本章のFP16重み容量・\codeinline{E4M3}$\times$\codeinline{E8M0} 無誤差変換・Clamped-SwiGLU上限・凸結合ノルム縮小・純ソフト成分コサインとDSpark損益分岐率（全24問実測値を含む）は、リポジトリのルートから \codeinline{uv run book/examples/ane_and_soft_thinking.py} で一括検算できる。
+\lstinputlisting[language=Python,columns=fullflexible,keepspaces=true,caption={ANE FP16展開・Marlin RMS整合・投機的Soft Thinkingの検算}]{examples/ane_and_soft_thinking.py}
