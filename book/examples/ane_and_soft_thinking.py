@@ -80,9 +80,19 @@ if __name__ == "__main__":
     assert round(red_seg_c0 * 100, 1) == 45.0
     assert round(red_seg_ovh * 100, 1) == 47.9
 
+    # 4. Speculative Soft Thinking (Draft-Soft Batch Verify) break-even target
+    t_round_s, r_dspark_think = 0.042837, 64.59
+    r_spec_25, r_spec_27 = 2.50 / t_round_s, 2.70 / t_round_s
+    req_25 = 1.0 - r_spec_25 / r_dspark_think
+    req_27 = 1.0 - r_spec_27 / r_dspark_think
+    assert round(r_spec_25, 1) == 58.4 and round(req_25 * 100, 1) == 9.6
+    assert round(r_spec_27, 1) == 63.0 and round(req_27 * 100, 1) == 2.4 < 2.64
+
     print(f"ANE FP16 weights: {layer_weights:,}/layer, {total_fp16_mib:.1f} MiB/40 layers")
     print(f"E4M3xE8M0->FP16 normal pairs checked={checked}, inexact={inexact}")
     print(f"Clamped-SwiGLU max={swiglu_max:.4f} (< 65504), 32K net saved={net_saved:.1f} J")
     print(f"Soft RMS: unscaled={rms(z_soft):.4f}, Marlin RMS=pre={rms(z_pre):.4f}")
     print(f"Break-even reduction: full-plain={red_full_plain*100:.1f}%, "
           f"segment(C=0)={red_seg_c0*100:.1f}%, segment(+ovh)={red_seg_ovh*100:.1f}%")
+    print(f"Speculative Soft (T_round=42.837ms): m=2.5->{r_spec_25:.1f} tok/s "
+          f"(req {req_25*100:.1f}%), m=2.7->{r_spec_27:.1f} tok/s (req {req_27*100:.1f}%)")
