@@ -32,10 +32,10 @@ ANEはFP16重みで動く。\codeinline{TensorFold} のSiOQチェックポイン
   g=\min(g_0,\,c),\qquad u=\operatorname{clip}(u_0,\,-c,\,c),\qquad
   h=\operatorname{SiLU}(g)\cdot u=\frac{g}{1+e^{-g}}\,u
 \]
-を計算する。$\operatorname{SiLU}(g)$ は $g\le 10$ で最大値 $10/(1+e^{-10})\simeq 9.99955$、負側でも最小値約 $-0.2785$ をとるから、任意の入力に対して $|h|<100\ll 65{,}504$ が成り立つ。さらに既存のMetal prefill経路は共有専門家の直前で隠れ状態 \codeinline{hn2}（BF16）を一度FP8へ量子化（\codeinline{act_quant}）していたが、ANE経路では非量子化の \codeinline{hn2} をそのまま \codeinline{IOSurface} へFP16変換して渡せる。その結果、CPU \codeinline{float64} 参照出力に対する最大絶対誤差は既存FP8経路の $0.1657$ から $0.00997$ へと $16.6$ 倍小さくなり、実 \codeinline{lm_head}（語彙 $129{,}280$）を通したTop-1一致率も $126/128$（$98.4\%$）となった。
+を計算する。$\operatorname{SiLU}(g)$ は $g\le 10$ で最大値 $10/(1+e^{-10})\simeq 9.99955$、負側でも最小値約 $-0.2785$ をとるから、任意の入力に対して $|h|<100\ll 65{,}504$ が成り立つ。なお既存のMetal prefill経路は共有専門家の直前で隠れ状態 \codeinline{hn2}（BF16）を一度FP8へ量子化（\codeinline{act_quant}）するが、ANE経路はこの量子化を省いて \codeinline{hn2} を \codeinline{IOSurface} へFP16変換して評価する。第2層で \codeinline{act_quant} を含む \codeinline{float64} 基準計算と比較した相対L2誤差はMetalの $0.0017$ に対しANEが $0.0748$ とビット単位では一致しない近似になるが、実 \codeinline{lm_head}（語彙 $129{,}280$）を通したMetalとのTop-1一致率は $127/128$（$99.2\%$）に収まる。
 
 \paragraph{\codeinline{ANEBinaryPoint}（\codeinline{Q12.20}固定小数点累算）の実機4層検証}
-さらに \codeinline{_ANEInMemoryModelDescriptor} の非公開コンパイラオプション \codeinline{ANEBinaryPoint}（32ビット符号付き固定小数点アキュムレータの小数ビット数 $B$、表現範囲 $\pm 2^{31-B}$）を、実チェックポイントの第2・14・20・39層の計4層（各層 $163{,}840$ 出力要素、計 $655{,}360$ 要素）で検査した。まず未指定時の \codeinline{_ANECompiler} 既定値は $B=16$（\codeinline{Q16.16}）と全 $655{,}360$ 要素で $100.0\%$ ビット完全一致し、また \codeinline{1x1 conv} 表現は \codeinline{matmul} 表現と出力ビットが完全一致したままコンパイル時間が $5.3$ 倍速い（$154\text{ ms}$ vs $820\text{ ms}$）。実機で有効な範囲は $B\in[4,31]$ であり、振幅が最大の最終第39層でも部分和ピークは $\max |y_{\mathrm{partial}}|=17.982$ に収まるため、$B=20$（\codeinline{Q12.20}、上限 $\pm 2^{11}=\pm 2{,}048$）なら $113.9$ 倍の余裕を保って小数精度を4ビット引き上げられる。結果として4層すべてで \codeinline{float64} 参照に対するRMSEが単調減少し（$-0.4\%\text{〜}-5.7\%$、第20層で $0.000511\to 0.000482$）、最終第39層出力に実 \codeinline{lm_head} を通したTop-1一致率は既存Metal SiOQ FP8 \codeinline{act_quant} 経路の $98/128$（$76.6\%$）に対しANE FP16（$B=16,20$）で $128/128$（$100.0\%$）となった（既定 \codeinline{TF_DSV41_ANE_BINARY_POINT=20}）。
+さらに \codeinline{_ANEInMemoryModelDescriptor} の非公開コンパイラオプション \codeinline{ANEBinaryPoint}（32ビット符号付き固定小数点アキュムレータの小数ビット数 $B$、表現範囲 $\pm 2^{31-B}$）を、実チェックポイントの第2・14・20・39層の計4層（乱数残差から生成した $128\times 5120$ 入力、各層 $163{,}840$ 出力要素、直列エンコーダ計測）で検査した。まず未指定時の \codeinline{_ANECompiler} 既定値は $B=16$（\codeinline{Q16.16}）と全 $655{,}360$ 要素で $100.0\%$ ビット完全一致し、また \codeinline{1x1 conv} 表現は \codeinline{matmul} 表現と出力ビットが完全一致したままコンパイル時間が約 $4.7\text{〜}5.3$ 倍速い（$137\text{〜}149\text{ ms}$ vs $651\text{〜}671\text{ ms}$）。実機で有効な範囲は $B\in[4,31]$ であり、振幅が最大の最終第39層でも部分和ピークは $\max |y_{\mathrm{partial}}|=36.892$ に収まるため、$B=20$（\codeinline{Q12.20}、上限 $\pm 2^{11}=\pm 2{,}048$）なら $55.5$ 倍の余裕を保って小数精度を4ビット引き上げられる。結果として評価速度ペナルティなしで4層すべてにおいて $B=16$ より非量子化 \codeinline{float64} 参照に対するRMSEが単調減少し（$-0.3\%\text{〜}-5.9\%$、第2層で $0.000992\to 0.000933$）、非量子化 \codeinline{float64} 基準の相対L2誤差も第14・20・39層ではANEがMetalを下回った（第39層で $0.0110$ vs $0.0392$、実 \codeinline{lm_head} Top-1一致率 $126\text{〜}127/128$、既定 \codeinline{TF_DSV41_ANE_BINARY_POINT=20}）。
 
 \paragraph{Metal 4のキュー境界待機と3段コマンドバッファ}
 macOS 26以降のMetal 4（\codeinline{MTL4CommandQueue}）でGPUとANEを本当に同時実行させるには、イベント待機の位置に注意がいる。Metal 4ではコマンドバッファに対する \codeinline{waitFor(event, value)} が途中のエンコーダ境界ではなく、そのコマンドバッファ全体の実行開始前（キュー境界）で評価される。したがって、ルーティング対象専門家を走らせるコマンドバッファと同じバッファにANE完了待ち \codeinline{waitFor(sig_out)} を付けると、GPU側の専門家計算そのものがANE終了まで直列に待たされてしまう。
@@ -58,7 +58,7 @@ macOS 26以降のMetal 4（\codeinline{MTL4CommandQueue}）でGPUとANEを本当
 \label{fig:ane-3cb}
 \end{figure}
 
-そこで実装では図\ref{fig:ane-3cb}の通り、1層のprefill（\codeinline{rows >= 128}）を3個のコマンドバッファに分割した。CB1が \codeinline{hn2} を \codeinline{IOSurface} に詰めて \codeinline{sig_in} を通知し、待機を持たないCB2が直ちにGPUで選択専門家を走らせ、並行してANEワーカが $s=128$ 単位で共有専門家を評価して \codeinline{sig_out} を返す。CB3だけが \codeinline{waitFor(sig_out)} を持って両者の出力を合流させる。さらにGPU側で共有専門家のためにだけ呼んでいたFP8活性化量子化も省ける。40層分のコンパイル済みANEモデルは2回目以降の起動ではキャッシュから $0.61\text{ s}$ で読み込まれ、プロセス物理メモリの増分は $+3.17\text{ GiB}$ であった。実行途中でANE評価が失敗した場合に備え、チャンク開始前のKV圧縮器 \codeinline{carry} を退避して自動的にMetal単独経路へ巻き戻すフォールバックも入れている。
+そこで実装では図\ref{fig:ane-3cb}の通り、1層のprefill（\codeinline{rows >= 128}）を3個のコマンドバッファに分割した（エンコーダ終了後にイベント通知・次エンコーダ開始前に待機する \codeinline{Chunk.handOff} によりMetal 3／Metal 4双方で動作する）。CB1が \codeinline{hn2} を \codeinline{IOSurface} に詰めて \codeinline{sig_in} を通知し、待機を持たないCB2が直ちにGPUで選択専門家を走らせ、並行してANEワーカが $s=128$ 単位で共有専門家を評価して \codeinline{sig_out} を返す。CB3だけが \codeinline{waitFor(sig_out)} を持って両者の出力を合流させる。さらにGPU側で共有専門家のためにだけ呼んでいたFP8活性化量子化も省ける。40層分のコンパイル済みANEモデルは2回目以降の起動ではキャッシュから $0.61\text{〜}0.78\text{ s}$ で読み込まれ、プロセス物理メモリの増分は $+3.17\text{ GiB}$ であった。実行途中でANE評価が失敗した場合に備え、チャンク開始前の窓リング・KV圧縮器 \codeinline{carry}・\codeinline{sink} を退避（\codeinline{prompt_rewind.zig}）して自動的にMetal単独経路へ完全巻き戻しするフォールバックも入れている（退避込みでも32K prefillは $1{,}008.8\text{ tok/s}$ を維持）。
 
 \paragraph{交互10回A/B実測とSoCエネルギー収支}
 熱やキャッシュの順序効果を消すため、Metal単独（\codeinline{B_metal}）とGPU $\parallel$ ANE並列（\codeinline{D_ane}、\codeinline{TF_DSV41_ANE_SHARED=1}）を5回ずつ交互に計10回ずつ走らせ、\codeinline{IOReport} の \codeinline{Energy Model} チャネルでM3 Ultra両ダイの消費エネルギーを計測した結果を表\ref{tab:ane-ab}に示す。
@@ -234,23 +234,23 @@ ON（40層並列） & ON（\codeinline{G1}: \codeinline{RMS=pre}） & \textbf{21
 
 第一に、混合確率重み $p_i$ を $L=4$ 段階（$1/4$ 刻み、\codeinline{SOFT\_LEVELS=4}）に量子化し、ドラフトと40層本体の量子化重みが全候補で一致した行のみを採択する決定論的ゲート（\codeinline{SOFT\_SPEC\_METRIC=exact}）を導入した。これにより反復実行間および \codeinline{--no-drafts}（1行逐次）との出力SHA-256が開発6課題すべてで $100\%$ ビット完全一致しながら、\codeinline{<think>} 速度 $49.6\text{ tok/s}$・24問ベンチマーク $18/24$ 正答を達成した（上限を $3{,}072\to 8{,}192\text{ tok}$ に広げた診断では、境界課題2問を全方式が自然停止で正答しており、3K予算での1〜2問差は探索打ち切り効果であることが確認できた）。
 
-第二に、従来は \codeinline{SOFT\_THINK=0} キャッシュの汚染を防ぐためSoft実行後のKV保存を抑止していたが、ツール呼び出しを何十ターンも回すエージェントでは2ターン目以降に会話全文を毎回再prefillして約 $4.7\text{ s}$ のTTFTが発生していた。そこで①Soft設定ハッシュ \codeinline{cacheTag} によるARC RAM／NVMeキー名前空間の厳密分離（\codeinline{SOFT\_THINK=0} 側への汚染ゼロ）とUAF安全な2段検索（\codeinline{soft\_tag} ミス時のみ \codeinline{base\_tag} 参照）、②ツール定義システムプロンプト（\codeinline{tools\_head}）内のリテラル \codeinline{<think>} 説明文を誤除去しない \codeinline{stripAssistantThinkingSpans} と \codeinline{resumedFn} 座標補正（上流 \href{https://github.com/gilby/TensorFold/pull/48}{PR \#48}）、③Soft混合特有の非標準BPE分割を再符号化で吸収する正準BPEエイリアス \codeinline{canon\_ids} の3点を統合した（\codeinline{TF\_DSV41\_SOFT\_CACHE\_KEEP=1}）。実機での3ターンツール対話および5ターン誤仮説修正エージェント試験の結果を表\ref{tab:soft-cache-keep}に示す。
+第二に、従来は \codeinline{SOFT\_THINK=0} キャッシュの汚染を防ぐためSoft実行後のKV保存を抑止していたが、ツール呼び出しを何十ターンも回すエージェントでは2ターン目以降に会話全文を毎回再prefillして約 $4.7\text{ s}$ のTTFTが発生していた。そこで①Soft設定ハッシュ \codeinline{cacheTag} によるARC RAM／NVMeキー名前空間の厳密分離（\codeinline{SOFT\_THINK=0} 側への汚染ゼロ、KV Exportとディスク \codeinline{radix v2} は物理トークン列の離散状態のみ保持）とUAF安全な2段検索（\codeinline{soft\_tag} ミス時のみ \codeinline{base\_tag} 参照、生成枠 \codeinline{max\_new} 不足時は通常prefillへ復帰）、②ツール定義システムプロンプト（\codeinline{tools\_head}）内のリテラル \codeinline{<think>} 説明文を誤除去しない \codeinline{stripAssistantThinkingSpans} と \codeinline{resumedFn} 座標補正（上流 \href{https://github.com/gilby/TensorFold/pull/48}{PR \#48}）、③Soft混合特有の非標準BPE分割を再符号化で吸収する正準BPEエイリアス \codeinline{canon\_ids}（\codeinline{TF\_DSV41\_CANON\_ALIAS=1}）の3点を統合した（\codeinline{TF\_DSV41\_SOFT\_CACHE\_KEEP=1}）。実機での長文ツール対話（3試行）および5ターン誤仮説修正エージェント試験の結果を表\ref{tab:soft-cache-keep}に示す。
 
 \begin{table}[htbp]
-\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
-\caption{マルチターン・ツール対話における分離Soft KVキャッシュ保持（\codeinline{SOFT\_CACHE\_KEEP=1}）の実測}
+\centering\footnotesize\setlength{\tabcolsep}{3.0pt}
+\caption{マルチターン・ツール対話における分離Soft KVキャッシュ保持（\codeinline{SOFT\_CACHE\_KEEP=1}＋\codeinline{CANON\_ALIAS=1}）の実測}
 \label{tab:soft-cache-keep}
 \begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xrrrr}
 \toprule
-条件 & Turn 2 / 3 TTFT & Turn 2〜4未キャッシュ合計 & 5ターン平均TTFT（総時間） & 誤仮説修正／退避回復\\\midrule
-\codeinline{SOFT\_THINK=0}（純離散基準） & 0.458 / 0.456 s & 249 tok（$51+83+115$） & 0.875 s（15.69 s） & PASS（369500 / 320）\\
-\codeinline{SOFT=1, KEEP=0}（従来） & 4.777 / 4.725 s & 757 tok（毎回全文再prefill） & 1.883 s（21.40 s） & PASS（369500 / 320）\\
-\textbf{\codeinline{SOFT=1, KEEP=1}（分離保持）} & \textbf{0.469 / 0.452 s} & \textbf{249 tok（$51+83+115$）} & \textbf{0.880 s（16.25 s）} & \textbf{PASS（369500 / 320）}\\
+条件 & Turn 2 TTFT（18 tok） & Turn 2〜4未キャッシュ & 5ターン平均TTFT（総時間） & 誤仮説修正／退避回復\\\midrule
+\codeinline{SOFT=0}（純離散基準） & 0.464〜0.478 s & 249 tok（$51+83+115$） & 0.886 s（24.76 s） & PASS（369500 / 320）\\
+\codeinline{SOFT=1, KEEP=0}（従来） & 4.731〜4.782 s & 757 tok（毎回全文再prefill） & 1.361 s（15.05 s） & PASS（369500 / 320）\\
+\textbf{\codeinline{SOFT=1, KEEP=1}} & \textbf{0.455〜0.462 s} & \textbf{249 tok（$51+83+115$）} & \textbf{0.883 s（16.21 s）} & \textbf{PASS（369500 / 320）}\\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-2ターン目以降のTTFTは $4.78\text{ s}\to 0.45\text{ s}$（約10倍高速化）へ短縮し、未キャッシュ差分トークン数も \codeinline{SOFT\_THINK=0} と1トークンの狂いもなく一致した。さらにTurn 5でキャッシュを強制退避させた場合も、可視トークン履歴からの離散再prefillへ自動フォールバックして正答を維持する。したがって運用上は、保守的既定を \codeinline{ANE\_SHARED=1}＋純離散DSpark \codeinline{D}、対話エージェントを含む高速潜在CoTを \codeinline{SOFT\_MODE=speculative}＋\codeinline{SOFT\_CACHE\_KEEP=1}（\codeinline{soft\_cos} 約 $60\text{ tok/s}$、ビット再現重視時は \codeinline{exact} $49.6\text{ tok/s}$）、1行厳密検証を \codeinline{SOFT\_MODE=segment}（\codeinline{G1}）と使い分けられる。
+2ターン目以降のTTFTは $4.73\text{〜}4.78\text{ s}\to 0.455\text{〜}0.462\text{ s}$（決定論的 \codeinline{exact} でも $0.458\text{〜}0.469\text{ s}$、約10.4倍高速化）へ短縮し、未キャッシュ差分トークン数も \codeinline{SOFT\_THINK=0} と1トークンの狂いもなく一致した。さらにTurn 5でキャッシュを強制退避させた場合も、可視トークン履歴からの離散再prefillへ自動フォールバックして正答を維持する。したがって運用上は、対話エージェントを含む日常既定を \codeinline{ANE\_SHARED=1}＋\codeinline{SOFT\_MODE=speculative}＋\codeinline{SOFT\_CACHE\_KEEP=1}＋\codeinline{CANON\_ALIAS=1}（\codeinline{soft\_cos} 約 $60\text{ tok/s}$、ビット再現重視時は \codeinline{exact} $49.6\text{ tok/s}$）、純離散を \codeinline{SOFT\_THINK=0}、1行厳密検証を \codeinline{SOFT\_MODE=segment}（\codeinline{G1}）と使い分けられる。
 
 \begin{exercise}
 （1）代表トークン埋め込み $e_a$ と2つのソフト成分 $\tilde{u},\tilde{v}$ が互いに直交し、$\|e_a\|_2=\|\tilde{u}\|_2=\|\tilde{v}\|_2=1$、混合比 $\alpha=0.5$ とする。$z=(1-\alpha)e_a+\alpha\tilde{u}$ と $\hat{z}=(1-\alpha)e_a+\alpha\tilde{v}$ の純ソフト成分コサイン $\cos(\tilde{u},\tilde{v})$ と混合後コサイン $\cos(z,\hat{z})$ をそれぞれ求めよ。（2）$T_{\mathrm{round}}=0.042837\text{ s}$、$r_{\mathrm{think}}=64.59\text{ tok/s}$ のとき、$\bar{m}=2.50$ および $\bar{m}=2.70$ での $r_{\mathrm{spec}}(\bar{m})$ と損益分岐削減率 $\rho_{\min}(\bar{m})$ を求めよ。

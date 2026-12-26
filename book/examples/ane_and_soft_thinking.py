@@ -98,16 +98,16 @@ if __name__ == "__main__":
     assert round(wall_red_pct, 1) == 34.2 and s_star_wall_s < d_wall_s
 
     # 5. ANEBinaryPoint Q12.20 headroom & multi-turn Soft KV cache parity
-    b_point, l39_peak = 20, 17.982
+    b_point, l39_peak = 20, 36.892
     q12_20_max = 2.0 ** (31 - b_point)
     headroom = q12_20_max / l39_peak
-    l20_rmse_red = (1.0 - 0.000482 / 0.000511) * 100
-    assert q12_20_max == 2048.0 and round(headroom, 1) == 113.9
-    assert round(l20_rmse_red, 1) == 5.7
+    l2_rmse_red = (1.0 - 0.000933 / 0.000992) * 100
+    assert q12_20_max == 2048.0 and round(headroom, 1) == 55.5
+    assert round(l2_rmse_red, 1) == 5.9
 
-    ttft_no_keep, ttft_keep = 4.777, 0.469
+    ttft_no_keep, ttft_keep = 4.782, 0.455
     uncached_keep = 51 + 83 + 115
-    assert round(ttft_no_keep / ttft_keep, 1) == 10.2
+    assert round(ttft_no_keep / ttft_keep, 1) == 10.5
     assert uncached_keep == 249 < 757
 
     print(f"ANE FP16: {total_fp16_mib:.1f} MiB, E4M3xE8M0 inexact={inexact}/{checked}")
