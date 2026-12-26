@@ -8,7 +8,7 @@
 
 第\ref{ch:forest}章では \codeinline{forest1040/ds4} を題材に、同じ物理層をもう一度通す再帰的深さと候補マスク圧縮を追った。本章では同じDeepSeek V4.1 Flash（1214版）を動かすもう一つの実装系であるZig＋Metal 4推論エンジン \codeinline{TensorFold}（\codeinline{SiOQ-L0-msimd}量子化＋3層DSpark MTP投機デコード）を題材に、2026年12月25〜26日にMac Studio（Apple M3 Ultra：80コアGPU・32コアApple Neural Engine・512 GiB Unified Memory）で検証した二つの問いを扱う。
 
-一つ目はハードウェアの問いである。GPUだけで推論しているとき、同じダイの上にある32コアのApple Neural Engine（ANE）は消費エネルギー $0.0\text{ mJ}$ のまま遊んでいる。MoE層のどの演算をANEに渡せば、待ち時間とSoC全体の消費ジュールが同時に減るのか。二つ目はアルゴリズムの問いである。\codeinline{<think>...</think>} の思考区間だけ上位 $K$ 個の候補埋め込みを確率重みで混ぜる連続潜在推論（Soft Thinking~\cite{soft-thinking}）は、すでに動いている投機デコードやマルチターン・ツール対話環境で実用になるのか。以下では実装ブランチ \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-ane-latentloop}{\codeinline{feat/dsv41-ane-latentloop}} および \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-speculative-soft-thinking}{\codeinline{feat/dsv41-speculative-soft-thinking}}（上流提案 \href{https://github.com/gilby/TensorFold/pull/47}{PR \#47}・\href{https://github.com/gilby/TensorFold/pull/48}{PR \#48}）と実験記録リポジトリ \href{https://github.com/forest1040/Marlin}{\codeinline{forest1040/Marlin}} に基づいて数値を追う。
+一つ目はハードウェアの問いである。GPUだけで推論しているとき、同じダイの上にある32コアのApple Neural Engine（ANE）は消費エネルギー $0.0\text{ mJ}$ のまま遊んでいる。MoE層のどの演算をANEに渡せば、待ち時間とSoC全体の消費ジュールが同時に減るのか。二つ目はアルゴリズムの問いである。\codeinline{<think>...</think>} の思考区間だけ上位 $K$ 個の候補埋め込みを確率重みで混ぜる連続潜在推論（Soft Thinking~\cite{soft-thinking}）は、すでに動いている投機デコードやマルチターン・ツール対話環境で実用になるのか。以下では実装ブランチ \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-ane-latentloop}{\codeinline{feat/dsv41-ane-latentloop}} および \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-speculative-soft-thinking}{\codeinline{feat/dsv41-speculative-soft-thinking}}（上流提案 \href{https://github.com/gilby/TensorFold/pull/47}{PR \#47}・\href{https://github.com/gilby/TensorFold/pull/48}{PR \#48}）の実機計測に基づいて数値を追う。
 
 \section{同じSoCの別演算器に何を渡すか――GPUとANEの40層並列prefill}
 \label{sec:ane-prefill}
@@ -16,7 +16,7 @@
 DeepSeek V4.1 Flashの本体は40層で、隠れ次元 $H=5120$、各層のMoEは384個のルーティング対象専門家から上位6個を選ぶ経路と、全トークンが必ず通る1個の共有専門家（中間幅 $W=2304$）の和で出力を作る。共有専門家はトークンごとの分岐を持たない密なSwiGLU FFN（射影 $w_1,w_3: 5120\to2304$ と $w_2: 2304\to5120$ の3枚）であるため、固定グラフをコンパイルして実行するANEの候補になりやすい。
 
 \paragraph{まず時間内訳と空間幅の下限を測る}
-コードを書き換える前に、M3 Ultra上で現行Metal実装の時間内訳とANE単体の特性を測ると、オフロード先として成立する区間と不採算になる区間がはっきり分かれる。\href{https://github.com/forest1040/Marlin/blob/8736492/ANE_RESEARCH_RESULTS_JA.md}{単体計測と時間分解の記録}
+コードを書き換える前に、M3 Ultra上で現行Metal実装の時間内訳とANE単体の特性を測ると、オフロード先として成立する区間と不採算になる区間がはっきり分かれる。
 
 \begin{enumerate}
 \item \textbf{ANEの空間幅 $s\ge 32$ 制約}：\codeinline{AppleNeuralEngine.framework} のMIL（Model Intermediate Language）では入力を4階テンソル \codeinline{[1, C, 1, s]} として渡す。コンパイラ自体は空間幅 $s=1$ や $s=16$ のプログラムも通すが、実機の \codeinline{ANEProgramProcessRequestDirect} は実行時に \codeinline{status=0x1d} で拒否し、有効な最小幅は $s=32$（1層評価中央値 $984\,\mu\mathrm{s}$）であった。実効演算性能は $s=128$（同 $842.8\text{〜}867.0\,\mu\mathrm{s}$、$10.45\text{〜}10.76\text{ TFLOPS}$）で飽和する。
@@ -81,7 +81,7 @@ macOS 26以降のMetal 4（\codeinline{MTL4CommandQueue}）でGPUとANEを本当
 128トークン未満の \codeinline{code_256} は閾値ゲートにより自動でスキップされ、ANE消費 $0.00\text{ J}$ のままDSpark生成速度（約 $90\text{ tok/s}$）を維持する。一方、4K〜32Kの長文検索では出力文字列のSHA-256が全件一致したまま先頭トークン到着時間（TTFT）が $6.8\text{〜}7.2\%$ 短縮し、32Kでは $1{,}008.7\text{ tok/s}$ に達した。同時にSoC全体の消費エネルギーも $5.0\text{〜}5.5\%$ 減少している。単体連続稼働試験（$s=128$ を2,000回評価）でも2,048行あたりの共有専門家演算エネルギーはGPU FP8の約 $1{,}310\text{ mJ}$ に対してANEシリコン単体で $103.0\text{ mJ}$（約 $12.7$ 倍の演算電力効率）であり、表\ref{tab:ane-ab}の収支と物理的に整合する。
 
 \begin{notebox}
-同じモデルでもエンジンが変わると採算は変わる。第\ref{ch:forest}章や付録Aで扱った \codeinline{ds4} のMetal実装では、大バッチprefillが層単位ではなくトークン中心のインターリーブ実行（\codeinline{moe_Batch} が選択専門家と共有専門家を同一コマンド列で処理し、512トークン単位でチャンク分割）になっているため、そのままでは40層のコンパイル済みANEグラフをまたぐ同期費用が利益を相殺しやすい。本節の改善量は「層主導で大きな行チャンクを流し、共有専門家が非融合で分離されている」という \codeinline{TensorFold} 側の構造に依存する。\href{https://github.com/forest1040/Marlin/blob/8736492/DS4_ANE_PORTABILITY_ANALYSIS_JA.md}{ds4への移植性分析}
+同じモデルでもエンジンが変わると採算は変わる。第\ref{ch:forest}章や付録Aで扱った \codeinline{ds4} のMetal実装では、大バッチprefillが層単位ではなくトークン中心のインターリーブ実行（\codeinline{moe_Batch} が選択専門家と共有専門家を同一コマンド列で処理し、512トークン単位でチャンク分割）になっているため、そのままでは40層のコンパイル済みANEグラフをまたぐ同期費用が利益を相殺しやすい。本節の改善量は「層主導で大きな行チャンクを流し、共有専門家が非融合で分離されている」という \codeinline{TensorFold} 側の構造に依存する。
 \end{notebox}
 
 \begin{exercise}
@@ -122,7 +122,7 @@ M3 Ultra上の実測（思考4課題合算：$N_{\mathrm{think}}=1{,}092$、$N_{
 となり、一様分布 $p_i=1/K$ では $r/\sqrt{K}$（$K=8$ なら約 $0.354\,r$）まで縮む。第0層のmHC混合と正規化に入る入力スケールが学習時の単一トークン分布から外れるため、推論が収束しにくくなる。そこでロード時に通常語彙 $[3,128000)$ 全体の平均埋め込みRMS $\bar{r}$ を \codeinline{float64} で1回前計算し、混合前に $\tilde{z}_{\mathrm{soft}} = (\bar{r}/\operatorname{RMS}(z_{\mathrm{soft}}))\,z_{\mathrm{soft}}$ とスケールを戻すMarlin系の事前正規化（\codeinline{RMS=pre}、条件 \codeinline{F1}：$K=8,\alpha=0.50,T_{\mathrm{soft}}=1.0$）を導入すると、6問すべて正答のまま合計思考長が $1{,}396$ トークン（$-5.2\%$、数論課題単体で $-30.7\%$）へ短縮した。早期終了規則（\codeinline{CLOSE_GAP=2.5}）との $2\times2$ 分離でも、離散＋早期終了が $-0.4\%$（$1{,}467$）にとどまるのに対し、\codeinline{F1}＋早期終了は $-8.3\%$（$1{,}351$）まで縮み、単なる打ち切りではなく潜在混合が収束時の確信度を押し上げていることが確認できた。単一ThreadgroupのMetal融合カーネル化により、1ステップあたりの速度負荷は $1\%$ 未満である。
 
 \paragraph{24問本評価での採否判定とハード×ソフト $2\times2$ 直交検証}
-開発分割で凍結した \codeinline{F1} 設定をDSparkと組み合わせ、5分野・全24問（コンテスト数学6、多段論理5、CRUXEval難問Pythonトレース5、FTQC距離 $2\to3$ を含む1-shot実コード修正4、16K〜32K長文多段ポインタ追跡4）の計72実行で対比較した結果を表\ref{tab:latentloop-24}にまとめる。\href{https://github.com/forest1040/Marlin/blob/8736492/LATENTLOOP_EVAL_RESULTS_JA.md}{Phase 4本評価と統計検定}
+開発分割で凍結した \codeinline{F1} 設定をDSparkと組み合わせ、5分野・全24問（コンテスト数学6、多段論理5、CRUXEval難問Pythonトレース5、FTQC距離 $2\to3$ を含む1-shot実コード修正4、16K〜32K長文多段ポインタ追跡4）の計72実行で対比較した結果を表\ref{tab:latentloop-24}にまとめる。
 
 \begin{table}[htbp]
 \centering\footnotesize\setlength{\tabcolsep}{3.5pt}
