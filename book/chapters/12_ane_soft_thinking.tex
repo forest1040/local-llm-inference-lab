@@ -6,9 +6,9 @@
 \cgitem 追加学習なしの潜在空間CoT（Soft Thinking）で埋め込みノルムが縮む理由と、投機デコード（DSpark MTP）に対する損益分岐式を導出し、$2\times2$実験および投機的Soft Thinkingの設計条件を整理する。
 \end{chaptergoal}
 
-第\ref{ch:forest}章では \codeinline{forest1040/ds4} を題材に、同じ物理層をもう一度通す再帰的深さと候補マスク圧縮を追った。本章では同じDeepSeek V4.1 Flash（1214版）を動かすもう一つの実装系であるZig＋Metal 4推論エンジン \codeinline{TensorFold}（\codeinline{SiOQ-L0-msimd}量子化＋3層DSpark MTP投機デコード）を題材に、2026年12月25日にMac Studio（Apple M3 Ultra：80コアGPU・32コアApple Neural Engine・512 GiB Unified Memory）で検証した二つの問いを扱う。
+第\ref{ch:forest}章では \codeinline{forest1040/ds4} を題材に、同じ物理層をもう一度通す再帰的深さと候補マスク圧縮を追った。本章では同じDeepSeek V4.1 Flash（1214版）を動かすもう一つの実装系であるZig＋Metal 4推論エンジン \codeinline{TensorFold}（\codeinline{SiOQ-L0-msimd}量子化＋3層DSpark MTP投機デコード）を題材に、2026年12月25〜26日にMac Studio（Apple M3 Ultra：80コアGPU・32コアApple Neural Engine・512 GiB Unified Memory）で検証した二つの問いを扱う。
 
-一つ目はハードウェアの問いである。GPUだけで推論しているとき、同じダイの上にある32コアのApple Neural Engine（ANE）は消費エネルギー $0.0\text{ mJ}$ のまま遊んでいる。MoE層のどの演算をANEに渡せば、待ち時間とSoC全体の消費ジュールが同時に減るのか。二つ目はアルゴリズムの問いである。\codeinline{<think>...</think>} の思考区間だけ上位 $K$ 個の候補埋め込みを確率重みで混ぜる連続潜在推論（Soft Thinking~\cite{soft-thinking}）は、すでに動いている投機デコードに実時間や正答率で勝てるのか。以下では実装ブランチ \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-ane-latentloop}{\codeinline{feat/dsv41-ane-latentloop}}（コミット \codeinline{b6220b298}、上流提案 \href{https://github.com/gilby/TensorFold/pull/47}{PR \#47}）と実験記録リポジトリ \href{https://github.com/forest1040/Marlin/tree/8736492}{\codeinline{forest1040/Marlin}} に固定して数値を追う。
+一つ目はハードウェアの問いである。GPUだけで推論しているとき、同じダイの上にある32コアのApple Neural Engine（ANE）は消費エネルギー $0.0\text{ mJ}$ のまま遊んでいる。MoE層のどの演算をANEに渡せば、待ち時間とSoC全体の消費ジュールが同時に減るのか。二つ目はアルゴリズムの問いである。\codeinline{<think>...</think>} の思考区間だけ上位 $K$ 個の候補埋め込みを確率重みで混ぜる連続潜在推論（Soft Thinking~\cite{soft-thinking}）は、すでに動いている投機デコードやマルチターン・ツール対話環境で実用になるのか。以下では実装ブランチ \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-ane-latentloop}{\codeinline{feat/dsv41-ane-latentloop}} および \href{https://github.com/forest1040/TensorFold/tree/feat/dsv41-speculative-soft-thinking}{\codeinline{feat/dsv41-speculative-soft-thinking}}（上流提案 \href{https://github.com/gilby/TensorFold/pull/47}{PR \#47}・\href{https://github.com/gilby/TensorFold/pull/48}{PR \#48}）と実験記録リポジトリ \href{https://github.com/forest1040/Marlin}{\codeinline{forest1040/Marlin}} に基づいて数値を追う。
 
 \section{同じSoCの別演算器に何を渡すか――GPUとANEの40層並列prefill}
 \label{sec:ane-prefill}
@@ -33,6 +33,9 @@ ANEはFP16重みで動く。\codeinline{TensorFold} のSiOQチェックポイン
   h=\operatorname{SiLU}(g)\cdot u=\frac{g}{1+e^{-g}}\,u
 \]
 を計算する。$\operatorname{SiLU}(g)$ は $g\le 10$ で最大値 $10/(1+e^{-10})\simeq 9.99955$、負側でも最小値約 $-0.2785$ をとるから、任意の入力に対して $|h|<100\ll 65{,}504$ が成り立つ。さらに既存のMetal prefill経路は共有専門家の直前で隠れ状態 \codeinline{hn2}（BF16）を一度FP8へ量子化（\codeinline{act_quant}）していたが、ANE経路では非量子化の \codeinline{hn2} をそのまま \codeinline{IOSurface} へFP16変換して渡せる。その結果、CPU \codeinline{float64} 参照出力に対する最大絶対誤差は既存FP8経路の $0.1657$ から $0.00997$ へと $16.6$ 倍小さくなり、実 \codeinline{lm_head}（語彙 $129{,}280$）を通したTop-1一致率も $126/128$（$98.4\%$）となった。
+
+\paragraph{\codeinline{ANEBinaryPoint}（\codeinline{Q12.20}固定小数点累算）の実機4層検証}
+さらに \codeinline{_ANEInMemoryModelDescriptor} の非公開コンパイラオプション \codeinline{ANEBinaryPoint}（32ビット符号付き固定小数点アキュムレータの小数ビット数 $B$、表現範囲 $\pm 2^{31-B}$）を、実チェックポイントの第2・14・20・39層の計4層（各層 $163{,}840$ 出力要素、計 $655{,}360$ 要素）で検査した。まず未指定時の \codeinline{_ANECompiler} 既定値は $B=16$（\codeinline{Q16.16}）と全 $655{,}360$ 要素で $100.0\%$ ビット完全一致し、また \codeinline{1x1 conv} 表現は \codeinline{matmul} 表現と出力ビットが完全一致したままコンパイル時間が $5.3$ 倍速い（$154\text{ ms}$ vs $820\text{ ms}$）。実機で有効な範囲は $B\in[4,31]$ であり、振幅が最大の最終第39層でも部分和ピークは $\max |y_{\mathrm{partial}}|=17.982$ に収まるため、$B=20$（\codeinline{Q12.20}、上限 $\pm 2^{11}=\pm 2{,}048$）なら $113.9$ 倍の余裕を保って小数精度を4ビット引き上げられる。結果として4層すべてで \codeinline{float64} 参照に対するRMSEが単調減少し（$-0.4\%\text{〜}-5.7\%$、第20層で $0.000511\to 0.000482$）、最終第39層出力に実 \codeinline{lm_head} を通したTop-1一致率は既存Metal SiOQ FP8 \codeinline{act_quant} 経路の $98/128$（$76.6\%$）に対しANE FP16（$B=16,20$）で $128/128$（$100.0\%$）となった（既定 \codeinline{TF_DSV41_ANE_BINARY_POINT=20}）。
 
 \paragraph{Metal 4のキュー境界待機と3段コマンドバッファ}
 macOS 26以降のMetal 4（\codeinline{MTL4CommandQueue}）でGPUとANEを本当に同時実行させるには、イベント待機の位置に注意がいる。Metal 4ではコマンドバッファに対する \codeinline{waitFor(event, value)} が途中のエンコーダ境界ではなく、そのコマンドバッファ全体の実行開始前（キュー境界）で評価される。したがって、ルーティング対象専門家を走らせるコマンドバッファと同じバッファにANE完了待ち \codeinline{waitFor(sig_out)} を付けると、GPU側の専門家計算そのものがANE終了まで直列に待たされてしまう。
@@ -224,7 +227,30 @@ ON（40層並列） & ON（\codeinline{G1}: \codeinline{RMS=pre}） & \textbf{21
 \end{tabularx}
 \end{table}
 
-実測から3つの明確な結論が得られる。第一に、\codeinline{S*}（$\tau_{\mathrm{soft}}=0.80$）は全24問（計 $13{,}190$ ウィンドウ）で平均確定長 $\bar{m}=3.159$（\codeinline{<think>} 速度 $59.89\text{ tok/s}$、長文多段では最大 $\bar{m}=4.27,\;72.7\text{ tok/s}$）を達成し、\codeinline{G1} の壁時計ペナルティ（$+51.7\%$）を完全に解消して純離散DSparkと同等以上の実時間（$842.96\text{ s}$、$52.69\text{ s/正答}$、対 \codeinline{G1} 秒/正答差95\% CI $[-40.67,-10.47]\text{ s}$、総SoC電力量 $136.37\text{ kJ}$ vs \codeinline{S\_098} の $152.15\text{ kJ}$）に到達した。第二に、\codeinline{S*} は動的切替 \codeinline{G3} と24問すべての正誤が完全一致（離散 \codeinline{D} が落とした数学 \codeinline{math\_grid\_odd2x2} を正答して数学 $4/6$、コードトレース5問は思考長 $3{,}497\text{ tok}$・$60.5\text{ s}$ で \codeinline{D} 比 $-24.6\%$ トークン削減・$-22.7\%$ 時間短縮）した上で総時間を $-14.4\%$ 有意に短縮（95\% CI $[-16.55,-4.53]\text{ s}$）しており、\codeinline{G3} の完全上位互換となった。第三に、閾値を $\tau_{\mathrm{soft}}=0.98$ まで厳格化しても正答集合は $16/24$ で変わらず、\codeinline{G1}（$17/24$）だけが通した \codeinline{logic\_dag\_critpath}（\codeinline{G1} で $2{,}313\text{ tok}$ vs 上限 $3{,}072\text{ tok}$）は $1\%$ 未満の連続ベクトル摂動でも2,000ステップ超の探索枝が伸びる境界課題であった。したがって運用上は、既定を \codeinline{ANE\_SHARED=1}＋純離散DSpark \codeinline{D}、速度犠牲ゼロで数学・コードトレースの潜在圧縮を得る高速モードを \codeinline{SOFT\_MODE=speculative}（\codeinline{S*}）、時間より到達精度を最優先する厳密モードを \codeinline{SOFT\_MODE=segment}（\codeinline{G1}）と使い分けるのが最適となる。
+実測から3つの明確な結論が得られる。第一に、\codeinline{S*}（$\tau_{\mathrm{soft}}=0.80$）は全24問（計 $13{,}190$ ウィンドウ）で平均確定長 $\bar{m}=3.159$（\codeinline{<think>} 速度 $59.89\text{ tok/s}$、長文多段では最大 $\bar{m}=4.27,\;72.7\text{ tok/s}$）を達成し、\codeinline{G1} の壁時計ペナルティ（$+51.7\%$）を完全に解消して純離散DSparkと同等以上の実時間（$842.96\text{ s}$、$52.69\text{ s/正答}$、対 \codeinline{G1} 秒/正答差95\% CI $[-40.67,-10.47]\text{ s}$、総SoC電力量 $136.37\text{ kJ}$ vs \codeinline{S\_098} の $152.15\text{ kJ}$）に到達した。第二に、\codeinline{S*} は動的切替 \codeinline{G3} と24問すべての正誤が完全一致（離散 \codeinline{D} が落とした数学 \codeinline{math\_grid\_odd2x2} を正答して数学 $4/6$、コードトレース5問は思考長 $3{,}497\text{ tok}$・$60.5\text{ s}$ で \codeinline{D} 比 $-24.6\%$ トークン削減・$-22.7\%$ 時間短縮）した上で総時間を $-14.4\%$ 有意に短縮（95\% CI $[-16.55,-4.53]\text{ s}$）しており、\codeinline{G3} の完全上位互換となった。第三に、閾値を $\tau_{\mathrm{soft}}=0.98$ まで厳格化しても正答集合は $16/24$ で変わらず、\codeinline{G1}（$17/24$）だけが通した \codeinline{logic\_dag\_critpath}（\codeinline{G1} で $2{,}313\text{ tok}$ vs 上限 $3{,}072\text{ tok}$）は $1\%$ 未満の連続ベクトル摂動でも2,000ステップ超の探索枝が伸びる境界課題であった（なお長文探索での過干渉を抑えるステップ減衰 \codeinline{STEP\_DECAY=1280,2048} を併用すると \codeinline{soft\_cos} でも $58.5\text{〜}60.6\text{ tok/s}$ のまま $17/24$ 正答・$8.07\text{ kJ/正答}$ まで伸びる）。
+
+\paragraph{決定論的 \codeinline{exact} ゲートとマルチターン・ツール対話の分離KVキャッシュ}
+さらにOpenCodeなどのコーディングエージェントで日常運用するため、①ビット単位の再現性と②マルチターン・ツール呼び出し時のKVキャッシュ保持を実装した。
+
+第一に、混合確率重み $p_i$ を $L=4$ 段階（$1/4$ 刻み、\codeinline{SOFT\_LEVELS=4}）に量子化し、ドラフトと40層本体の量子化重みが全候補で一致した行のみを採択する決定論的ゲート（\codeinline{SOFT\_SPEC\_METRIC=exact}）を導入した。これにより反復実行間および \codeinline{--no-drafts}（1行逐次）との出力SHA-256が開発6課題すべてで $100\%$ ビット完全一致しながら、\codeinline{<think>} 速度 $49.6\text{ tok/s}$・24問ベンチマーク $18/24$ 正答を達成した（上限を $3{,}072\to 8{,}192\text{ tok}$ に広げた診断では、境界課題2問を全方式が自然停止で正答しており、3K予算での1〜2問差は探索打ち切り効果であることが確認できた）。
+
+第二に、従来は \codeinline{SOFT\_THINK=0} キャッシュの汚染を防ぐためSoft実行後のKV保存を抑止していたが、ツール呼び出しを何十ターンも回すエージェントでは2ターン目以降に会話全文を毎回再prefillして約 $4.7\text{ s}$ のTTFTが発生していた。そこで①Soft設定ハッシュ \codeinline{cacheTag} によるARC RAM／NVMeキー名前空間の厳密分離（\codeinline{SOFT\_THINK=0} 側への汚染ゼロ）とUAF安全な2段検索（\codeinline{soft\_tag} ミス時のみ \codeinline{base\_tag} 参照）、②ツール定義システムプロンプト（\codeinline{tools\_head}）内のリテラル \codeinline{<think>} 説明文を誤除去しない \codeinline{stripAssistantThinkingSpans} と \codeinline{resumedFn} 座標補正（上流 \href{https://github.com/gilby/TensorFold/pull/48}{PR \#48}）、③Soft混合特有の非標準BPE分割を再符号化で吸収する正準BPEエイリアス \codeinline{canon\_ids} の3点を統合した（\codeinline{TF\_DSV41\_SOFT\_CACHE\_KEEP=1}）。実機での3ターンツール対話および5ターン誤仮説修正エージェント試験の結果を表\ref{tab:soft-cache-keep}に示す。
+
+\begin{table}[htbp]
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\caption{マルチターン・ツール対話における分離Soft KVキャッシュ保持（\codeinline{SOFT\_CACHE\_KEEP=1}）の実測}
+\label{tab:soft-cache-keep}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}Xrrrr}
+\toprule
+条件 & Turn 2 / 3 TTFT & Turn 2〜4未キャッシュ合計 & 5ターン平均TTFT（総時間） & 誤仮説修正／退避回復\\\midrule
+\codeinline{SOFT\_THINK=0}（純離散基準） & 0.458 / 0.456 s & 249 tok（$51+83+115$） & 0.875 s（15.69 s） & PASS（369500 / 320）\\
+\codeinline{SOFT=1, KEEP=0}（従来） & 4.777 / 4.725 s & 757 tok（毎回全文再prefill） & 1.883 s（21.40 s） & PASS（369500 / 320）\\
+\textbf{\codeinline{SOFT=1, KEEP=1}（分離保持）} & \textbf{0.469 / 0.452 s} & \textbf{249 tok（$51+83+115$）} & \textbf{0.880 s（16.25 s）} & \textbf{PASS（369500 / 320）}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+2ターン目以降のTTFTは $4.78\text{ s}\to 0.45\text{ s}$（約10倍高速化）へ短縮し、未キャッシュ差分トークン数も \codeinline{SOFT\_THINK=0} と1トークンの狂いもなく一致した。さらにTurn 5でキャッシュを強制退避させた場合も、可視トークン履歴からの離散再prefillへ自動フォールバックして正答を維持する。したがって運用上は、保守的既定を \codeinline{ANE\_SHARED=1}＋純離散DSpark \codeinline{D}、対話エージェントを含む高速潜在CoTを \codeinline{SOFT\_MODE=speculative}＋\codeinline{SOFT\_CACHE\_KEEP=1}（\codeinline{soft\_cos} 約 $60\text{ tok/s}$、ビット再現重視時は \codeinline{exact} $49.6\text{ tok/s}$）、1行厳密検証を \codeinline{SOFT\_MODE=segment}（\codeinline{G1}）と使い分けられる。
 
 \begin{exercise}
 （1）代表トークン埋め込み $e_a$ と2つのソフト成分 $\tilde{u},\tilde{v}$ が互いに直交し、$\|e_a\|_2=\|\tilde{u}\|_2=\|\tilde{v}\|_2=1$、混合比 $\alpha=0.5$ とする。$z=(1-\alpha)e_a+\alpha\tilde{u}$ と $\hat{z}=(1-\alpha)e_a+\alpha\tilde{v}$ の純ソフト成分コサイン $\cos(\tilde{u},\tilde{v})$ と混合後コサイン $\cos(z,\hat{z})$ をそれぞれ求めよ。（2）$T_{\mathrm{round}}=0.042837\text{ s}$、$r_{\mathrm{think}}=64.59\text{ tok/s}$ のとき、$\bar{m}=2.50$ および $\bar{m}=2.70$ での $r_{\mathrm{spec}}(\bar{m})$ と損益分岐削減率 $\rho_{\min}(\bar{m})$ を求めよ。

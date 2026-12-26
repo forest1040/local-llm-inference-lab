@@ -97,8 +97,22 @@ if __name__ == "__main__":
     wall_red_pct = (1.0 - s_star_wall_s / g1_wall_s) * 100
     assert round(wall_red_pct, 1) == 34.2 and s_star_wall_s < d_wall_s
 
+    # 5. ANEBinaryPoint Q12.20 headroom & multi-turn Soft KV cache parity
+    b_point, l39_peak = 20, 17.982
+    q12_20_max = 2.0 ** (31 - b_point)
+    headroom = q12_20_max / l39_peak
+    l20_rmse_red = (1.0 - 0.000482 / 0.000511) * 100
+    assert q12_20_max == 2048.0 and round(headroom, 1) == 113.9
+    assert round(l20_rmse_red, 1) == 5.7
+
+    ttft_no_keep, ttft_keep = 4.777, 0.469
+    uncached_keep = 51 + 83 + 115
+    assert round(ttft_no_keep / ttft_keep, 1) == 10.2
+    assert uncached_keep == 249 < 757
+
     print(f"ANE FP16: {total_fp16_mib:.1f} MiB, E4M3xE8M0 inexact={inexact}/{checked}")
+    print(f"ANE Q12.20: range=+-{q12_20_max:.0f}, L39 headroom={headroom:.1f}x")
     print(f"Soft RMS: raw={rms(z_soft):.4f}, pre={rms(z_pre):.4f}; "
           f"orth soft_cos={cosine(u_soft, v_soft):.2f} vs full_cos={cosine(z_tgt, z_drf):.2f}")
     print(f"Speculative Soft S*: 24-task wall {g1_wall_s:.1f}s -> {s_star_wall_s:.1f}s "
-          f"(-{wall_red_pct:.1f}%, faster than discrete DSpark {d_wall_s:.1f}s)")
+          f"(-{wall_red_pct:.1f}%), tool TTFT {ttft_no_keep:.2f}s -> {ttft_keep:.2f}s")
